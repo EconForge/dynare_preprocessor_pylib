@@ -218,7 +218,13 @@ if not build_library.disabled()
       nb_combined_cpp = fs.copyfile(nb_paths[3], 'nb_combined.cpp')
 
       py3_dep = py3_inst.dependency(required : false)
-      pylib_deps = [boost_dep, threads_dep]
+      openmp_dep = dependency('openmp', required : false)
+      # Eigen (header-only) is used by the perturbation solver
+      eigen_dep = dependency('eigen3')
+      pylib_deps = [boost_dep, threads_dep, eigen_dep]
+      if openmp_dep.found()
+        pylib_deps += [openmp_dep]
+      endif
       if py3_dep.found()
         pylib_deps += [py3_dep]
       endif
@@ -226,6 +232,8 @@ if not build_library.disabled()
       dynare_pylib = py3_inst.extension_module(
         '_dynare_preprocessor',
         'DynLib.cc',
+        'Perturbation.cc',
+        'Tape.cc',
         'PythonBindings.cc',
         nb_combined_cpp,
         include_directories : [preprocessor_incdir, nanobind_inc],
@@ -241,6 +249,18 @@ if not build_library.disabled()
       configure_file(
         input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / '__init__.py',
         output : '__init__.py',
+        build_subdir : 'dynare_preprocessor',
+        copy : true
+      )
+      configure_file(
+        input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / 'perturbation.py',
+        output : 'perturbation.py',
+        build_subdir : 'dynare_preprocessor',
+        copy : true
+      )
+      configure_file(
+        input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / 'tape.py',
+        output : 'tape.py',
         build_subdir : 'dynare_preprocessor',
         copy : true
       )

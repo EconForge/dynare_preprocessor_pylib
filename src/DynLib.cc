@@ -23,8 +23,10 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <typeinfo>
+#include <unordered_map>
 
 #include <boost/algorithm/string.hpp>
 
@@ -714,5 +716,454 @@ DynareModel::derivatives(
       res.push_back(coords);
     }
   return res;
+}
+
+namespace
+{
+
+tape::Opcode
+to_tape_unary_opcode(UnaryOpcode op)
+{
+  using tape::Opcode;
+  switch (op)
+    {
+    case UnaryOpcode::uminus:
+      return Opcode::neg;
+    case UnaryOpcode::exp:
+      return Opcode::exp;
+    case UnaryOpcode::log:
+      return Opcode::log;
+    case UnaryOpcode::log10:
+      return Opcode::log10;
+    case UnaryOpcode::cos:
+      return Opcode::cos;
+    case UnaryOpcode::sin:
+      return Opcode::sin;
+    case UnaryOpcode::tan:
+      return Opcode::tan;
+    case UnaryOpcode::acos:
+      return Opcode::acos;
+    case UnaryOpcode::asin:
+      return Opcode::asin;
+    case UnaryOpcode::atan:
+      return Opcode::atan;
+    case UnaryOpcode::cosh:
+      return Opcode::cosh;
+    case UnaryOpcode::sinh:
+      return Opcode::sinh;
+    case UnaryOpcode::tanh:
+      return Opcode::tanh;
+    case UnaryOpcode::acosh:
+      return Opcode::acosh;
+    case UnaryOpcode::asinh:
+      return Opcode::asinh;
+    case UnaryOpcode::atanh:
+      return Opcode::atanh;
+    case UnaryOpcode::sqrt:
+      return Opcode::sqrt;
+    case UnaryOpcode::cbrt:
+      return Opcode::cbrt;
+    case UnaryOpcode::abs:
+      return Opcode::abs;
+    case UnaryOpcode::sign:
+      return Opcode::sign;
+    case UnaryOpcode::steadyState:
+      return Opcode::steady_state;
+    case UnaryOpcode::erf:
+      return Opcode::erf;
+    case UnaryOpcode::erfc:
+      return Opcode::erfc;
+    default:
+      throw ModelSemanticException("TapeFun: unsupported unary opcode in expression");
+    }
+}
+
+tape::Opcode
+to_tape_binary_opcode(BinaryOpcode op)
+{
+  using tape::Opcode;
+  switch (op)
+    {
+    case BinaryOpcode::plus:
+      return Opcode::add;
+    case BinaryOpcode::minus:
+    case BinaryOpcode::equal:
+      return Opcode::sub;
+    case BinaryOpcode::times:
+      return Opcode::mul;
+    case BinaryOpcode::divide:
+      return Opcode::div;
+    case BinaryOpcode::power:
+      return Opcode::pow;
+    case BinaryOpcode::powerDeriv:
+      return Opcode::pow_deriv;
+    case BinaryOpcode::max:
+      return Opcode::max;
+    case BinaryOpcode::min:
+      return Opcode::min;
+    case BinaryOpcode::less:
+      return Opcode::lt;
+    case BinaryOpcode::greater:
+      return Opcode::gt;
+    case BinaryOpcode::lessEqual:
+      return Opcode::le;
+    case BinaryOpcode::greaterEqual:
+      return Opcode::ge;
+    case BinaryOpcode::equalEqual:
+      return Opcode::eq;
+    case BinaryOpcode::different:
+      return Opcode::ne;
+    }
+  __builtin_unreachable();
+}
+
+tape::Opcode
+to_tape_trinary_opcode(TrinaryOpcode op)
+{
+  using tape::Opcode;
+  switch (op)
+    {
+    case TrinaryOpcode::normcdf:
+      return Opcode::normcdf;
+    case TrinaryOpcode::normpdf:
+      return Opcode::normpdf;
+    }
+  __builtin_unreachable();
+}
+
+class ModelTapeCompiler
+{
+public:
+  ModelTapeCompiler(tape::TapeFun& tf, const ModFile& mod_file,
+                    std::span<const double> folded_params, bool is_dynamic, bool include_labels,
+                    int group_exo_det, int group_params) :
+      tf_ {tf},
+      mod_file_ {mod_file},
+      table_ {mod_file.symbol_table},
+      folded_params_ {folded_params},
+      is_dynamic_ {is_dynamic},
+      include_labels_ {include_labels},
+      group_exo_det_ {group_exo_det},
+      group_params_ {group_params}
+  {
+  }
+
+  int
+  compile(expr_t e)
+  {
+    if (auto it = expr_memo_.find(e); it != expr_memo_.end())
+      return it->second;
+
+    int id = -1;
+    switch (expression_type(e))
+      {
+      case ExprNodeType::NumConstNode:
+        {
+          auto* nc = static_cast<NumConstNode*>(e);
+          id = tf_.emit_const(mod_file_.num_constants.getDouble(nc->id));
+          break;
+        }
+      case ExprNodeType::VariableNode:
+        {
+          auto* v = static_cast<VariableNode*>(e);
+          const int sid = table_.getTypeSpecificID(v->symb_id);
+          const std::string& sym_name = table_.getName(v->symb_id);
+          switch (table_.getType(v->symb_id))
+            {
+            case SymbolType::endogenous:
+              if (is_dynamic_)
+                {
+                  if (v->lag < -1 || v->lag > 1)
+                    throw ModelSemanticException(
+                        "TapeFun: only lags/leads -1, 0 and 1 are supported in dynamic model");
+                  const int group = 1 - v->lag;
+                  std::string lbl;
+                  if (include_labels_)
+                    {
+                      lbl = sym_name;
+                      if (v->lag == 1)
+                        lbl += "(+1)";
+                      else if (v->lag == -1)
+                        lbl += "(-1)";
+                    }
+                  id = tf_.emit_in(group, sid, std::move(lbl));
+                }
+              else
+                id = tf_.emit_in(0, sid, include_labels_ ? sym_name : std::string {});
+              break;
+            case SymbolType::exogenous:
+              if (is_dynamic_ && v->lag != 0)
+                throw ModelSemanticException(
+                    "TapeFun: exogenous variables must have lag 0 in dynamic model");
+              id = tf_.emit_in(is_dynamic_ ? 3 : 1, sid,
+                               include_labels_ ? sym_name : std::string {});
+              break;
+            case SymbolType::exogenousDet:
+              if (group_exo_det_ < 0)
+                throw ModelSemanticException("TapeFun: unexpected deterministic exogenous symbol");
+              id = tf_.emit_in(group_exo_det_, sid, include_labels_ ? sym_name : std::string {});
+              break;
+            case SymbolType::parameter:
+              if (!folded_params_.empty())
+                id = tf_.emit_const(folded_params_[sid]);
+              else
+                id = tf_.emit_in(group_params_, sid, include_labels_ ? sym_name : std::string {});
+              break;
+            default:
+              throw ModelSemanticException("TapeFun: unsupported symbol type in equation ("
+                                           + sym_name + ")");
+            }
+          break;
+        }
+      case ExprNodeType::UnaryOpNode:
+        {
+          auto* u = static_cast<UnaryOpNode*>(e);
+          const int a = compile(u->arg);
+          id = tf_.emit_op(to_tape_unary_opcode(u->op_code), a);
+          break;
+        }
+      case ExprNodeType::BinaryOpNode:
+        {
+          auto* bn = static_cast<BinaryOpNode*>(e);
+          const int a = compile(bn->arg1);
+          const int b = compile(bn->arg2);
+          const tape::Opcode op = to_tape_binary_opcode(bn->op_code);
+          const int order = (op == tape::Opcode::pow_deriv) ? bn->powerDerivOrder : -1;
+          id = tf_.emit_op(op, a, b, order);
+          break;
+        }
+      case ExprNodeType::TrinaryOpNode:
+        {
+          auto* tn = static_cast<TrinaryOpNode*>(e);
+          const int a = compile(tn->arg1);
+          const int b = compile(tn->arg2);
+          const int c = compile(tn->arg3);
+          id = tf_.emit_op(to_tape_trinary_opcode(tn->op_code), a, b, c);
+          break;
+        }
+      }
+
+    expr_memo_[e] = id;
+    return id;
+  }
+
+private:
+  tape::TapeFun& tf_;
+  const ModFile& mod_file_;
+  const SymbolTable& table_;
+  std::span<const double> folded_params_;
+  bool is_dynamic_;
+  bool include_labels_;
+  int group_exo_det_;
+  int group_params_;
+  std::unordered_map<expr_t, int> expr_memo_;
+};
+
+} // namespace
+
+tape::TapeFun
+build_dynamic_tape(const DynareModel& model, int derivs_order,
+                   std::span<const double> folded_params, bool include_labels)
+{
+  const ModFile& mod_file = model.get_mod_file();
+  const auto& eqs = model.dynamic_equations();
+  const auto& derivs = model.dynamic_derivatives();
+  const int n_endo = static_cast<int>(model.endogenous.size());
+  const int n_exo = static_cast<int>(model.exogenous.size());
+  const int n_exo_det = static_cast<int>(model.exogenous_det.size());
+  const int n_param = static_cast<int>(model.parameters.size());
+  const int n_eq = static_cast<int>(eqs.size());
+
+  if (!folded_params.empty() && static_cast<int>(folded_params.size()) != n_param)
+    throw std::invalid_argument("build_dynamic_tape: folded_params size mismatch");
+
+  const auto endo_syms = include_labels ? model.endogenous : std::vector<std::string> {};
+
+  tape::TapeFun tf;
+  tf.add_input({"y_future", {n_endo}, endo_syms, false});
+  tf.add_input({"y_curr", {n_endo}, endo_syms, false});
+  tf.add_input({"y_past", {n_endo}, endo_syms, false});
+  tf.add_input(
+      {"exo", {n_exo}, include_labels ? model.exogenous : std::vector<std::string> {}, false});
+
+  int group_exo_det = -1;
+  if (n_exo_det > 0)
+    group_exo_det = tf.add_input({"exo_det",
+                                  {n_exo_det},
+                                  include_labels ? model.exogenous_det : std::vector<std::string> {},
+                                  false});
+
+  const int group_params = tf.add_input(
+      {"params", {n_param}, include_labels ? model.parameters : std::vector<std::string> {}, true});
+
+  ModelTapeCompiler compiler(tf, mod_file, folded_params, /*is_dynamic=*/true, include_labels,
+                             group_exo_det, group_params);
+
+  const int out_res = tf.add_output({"residual", {n_eq}, tape::TensorFormat::dense, {}});
+  for (int eq = 0; eq < n_eq; eq++)
+    {
+      const int node_id = compiler.compile(eqs[eq]);
+      tf.emit_out(out_res, {eq}, node_id,
+                  include_labels ? ("eq[" + std::to_string(eq) + "]") : "");
+    }
+
+  if (derivs_order >= 1 && derivs.size() > 1)
+    {
+      const int out_j_fut
+          = tf.add_output({"J_future", {n_eq, n_endo}, tape::TensorFormat::sparse_coo, {}});
+      const int out_j_cur
+          = tf.add_output({"J_curr", {n_eq, n_endo}, tape::TensorFormat::sparse_coo, {}});
+      const int out_j_pas
+          = tf.add_output({"J_past", {n_eq, n_endo}, tape::TensorFormat::sparse_coo, {}});
+      const int out_j_exo
+          = tf.add_output({"J_exo", {n_eq, n_exo}, tape::TensorFormat::sparse_coo, {}});
+      int out_j_exd = -1;
+      if (n_exo_det > 0)
+        out_j_exd = tf.add_output(
+            {"J_exo_det", {n_eq, n_exo_det}, tape::TensorFormat::sparse_coo, {}});
+
+      for (const auto& [vect, expr] : derivs[1])
+        {
+          const int eq = vect[0];
+          const int deriv_id = vect[1];
+          const auto [st, tsid, lag] = model.dynamic_deriv_info(deriv_id);
+          const int val_id = compiler.compile(expr);
+          switch (st)
+            {
+            case SymbolType::endogenous:
+              if (lag == 1)
+                tf.emit_out(out_j_fut, {eq, tsid}, val_id);
+              else if (lag == 0)
+                tf.emit_out(out_j_cur, {eq, tsid}, val_id);
+              else if (lag == -1)
+                tf.emit_out(out_j_pas, {eq, tsid}, val_id);
+              break;
+            case SymbolType::exogenous:
+              tf.emit_out(out_j_exo, {eq, tsid}, val_id);
+              break;
+            case SymbolType::exogenousDet:
+              if (out_j_exd >= 0)
+                tf.emit_out(out_j_exd, {eq, tsid}, val_id);
+              break;
+            default:
+              break;
+            }
+        }
+
+      const int n_dyn_vars = 3 * n_endo + n_exo + n_exo_det;
+      auto map_deriv_id = [&](int deriv_id) -> int {
+        const auto [st, tsid, lag] = model.dynamic_deriv_info(deriv_id);
+        switch (st)
+          {
+          case SymbolType::endogenous:
+            return (1 - lag) * n_endo + tsid;
+          case SymbolType::exogenous:
+            return 3 * n_endo + tsid;
+          case SymbolType::exogenousDet:
+            return 3 * n_endo + n_exo + tsid;
+          default:
+            return -1;
+          }
+      };
+
+      const int max_o = std::min(derivs_order, static_cast<int>(derivs.size()) - 1);
+      for (int o = 2; o <= max_o; o++)
+        {
+          std::vector<int> shape(static_cast<size_t>(o + 1), n_dyn_vars);
+          shape[0] = n_eq;
+          std::vector<int> sym_axes(static_cast<size_t>(o));
+          std::iota(sym_axes.begin(), sym_axes.end(), 1);
+          const int out_go = tf.add_output({"g" + std::to_string(o),
+                                            std::move(shape),
+                                            tape::TensorFormat::sparse_symmetric_coo,
+                                            std::move(sym_axes)});
+
+          for (const auto& [vect, expr] : derivs[o])
+            {
+              std::vector<int> coords(static_cast<size_t>(o + 1));
+              coords[0] = vect[0];
+              bool valid = true;
+              for (int k = 1; k <= o; k++)
+                {
+                  const int mapped = map_deriv_id(vect[k]);
+                  if (mapped < 0)
+                    {
+                      valid = false;
+                      break;
+                    }
+                  coords[k] = mapped;
+                }
+              if (!valid)
+                continue;
+              std::ranges::sort(coords.begin() + 1, coords.end());
+              const int val_id = compiler.compile(expr);
+              tf.emit_out(out_go, std::move(coords), val_id);
+            }
+        }
+    }
+
+  return tf;
+}
+
+tape::TapeFun
+build_static_tape(const DynareModel& model, int derivs_order,
+                  std::span<const double> folded_params, bool include_labels)
+{
+  const ModFile& mod_file = model.get_mod_file();
+  const auto& eqs = model.static_equations();
+  const auto& derivs = model.static_derivatives();
+  const int n_endo = static_cast<int>(model.endogenous.size());
+  const int n_exo = static_cast<int>(model.exogenous.size());
+  const int n_exo_det = static_cast<int>(model.exogenous_det.size());
+  const int n_param = static_cast<int>(model.parameters.size());
+  const int n_eq = static_cast<int>(eqs.size());
+
+  if (!folded_params.empty() && static_cast<int>(folded_params.size()) != n_param)
+    throw std::invalid_argument("build_static_tape: folded_params size mismatch");
+
+  tape::TapeFun tf;
+  tf.add_input(
+      {"y", {n_endo}, include_labels ? model.endogenous : std::vector<std::string> {}, false});
+  tf.add_input(
+      {"exo", {n_exo}, include_labels ? model.exogenous : std::vector<std::string> {}, false});
+
+  int group_exo_det = -1;
+  if (n_exo_det > 0)
+    group_exo_det = tf.add_input({"exo_det",
+                                  {n_exo_det},
+                                  include_labels ? model.exogenous_det : std::vector<std::string> {},
+                                  false});
+
+  const int group_params = tf.add_input(
+      {"params", {n_param}, include_labels ? model.parameters : std::vector<std::string> {}, true});
+
+  ModelTapeCompiler compiler(tf, mod_file, folded_params, /*is_dynamic=*/false, include_labels,
+                             group_exo_det, group_params);
+
+  const int out_res = tf.add_output({"residual", {n_eq}, tape::TensorFormat::dense, {}});
+  for (int eq = 0; eq < n_eq; eq++)
+    {
+      const int node_id = compiler.compile(eqs[eq]);
+      tf.emit_out(out_res, {eq}, node_id,
+                  include_labels ? ("eq[" + std::to_string(eq) + "]") : "");
+    }
+
+  if (derivs_order >= 1 && derivs.size() > 1)
+    {
+      const int out_j = tf.add_output({"J", {n_eq, n_endo}, tape::TensorFormat::sparse_coo, {}});
+      for (const auto& [vect, expr] : derivs[1])
+        {
+          const int eq = vect[0];
+          const int deriv_id = vect[1];
+          const auto [st, tsid] = model.static_deriv_info(deriv_id);
+          if (st == SymbolType::endogenous)
+            {
+              const int val_id = compiler.compile(expr);
+              tf.emit_out(out_j, {eq, tsid}, val_id);
+            }
+        }
+    }
+
+  return tf;
 }
 

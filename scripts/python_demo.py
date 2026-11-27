@@ -1,10 +1,11 @@
 """Parse a small RBC model with `dynare_preprocessor` and exercise the Python API.
 
 Loads an RBC model written in Dynare syntax (as an in-memory string), evaluates
-the dynamic residuals at the steady state, and validates the analytic Jacobian
-blocks against finite-difference approximations.
+the dynamic residuals at the steady state, validates the analytic Jacobian
+blocks against finite-difference approximations, and solves the model at
+increasing perturbation orders with `TaylorPerturbation`.
 
-Usage: pixi run python_demo
+Usage: pixi run python_demo [max_order]   (default max_order = 6)
 """
 
 import contextlib
@@ -22,7 +23,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from dynare_preprocessor import DynareModel
+from dynare_preprocessor import DynareModel, TaylorPerturbation
 
 RBC = """
 var c, r, w, n, k, i, y, a;
@@ -115,7 +116,7 @@ def finite_difference_jacobian(func, x0, delta=1e-7):
     return jac
 
 
-def main():
+def main(max_order=6):
     console.print(
         Panel(
             "[bold red]⚠  Warning: the Python API is [u]not[/u] definitive "
@@ -128,7 +129,7 @@ def main():
     show_code(
         "1. Parse the model",
         """
-from dynare_preprocessor import DynareModel
+from dynare_preprocessor import DynareModel, TaylorPerturbation
 
 model = DynareModel(RBC, stochastic=True, params_derivs_order=1)   # RBC: .mod source (or a path to a .mod file)
 """,
@@ -216,6 +217,41 @@ jb = model.jacobian_blocks(y_ss, y_ss, y_ss, e_ss, ed_ss, p_ss)
         Text(f"all blocks computed in {1e3 * elapsed:.2f} ms", style="dim"), justify="right"
     )
 
+    console.print()
+    show_code(
+        f"4. Solve with TaylorPerturbation at orders 1 to {max_order}",
+        f"""
+for order in range(1, {max_order + 1}):
+    tp = TaylorPerturbation(model, order).solve()
+    tp.exponents.shape[0]   # number of monomials in w = (xhat, u, sigma)
+    tp.max_residual         # max |degree-k residual|
+    tp.coef(s=2)            # risk correction (sigma^2 term)
+""",
+    )
+    ptable = Table(title="TaylorPerturbation", title_style="bold")
+    ptable.add_column("order", justify="right", style="cyan")
+    ptable.add_column("monomials", justify="right")
+    ptable.add_column("time (ms)", justify="right", style="green")
+    ptable.add_column("max residual", justify="right")
+    ptable.add_column("risk corr. c", justify="right", style="magenta")
+
+    ic = model.endogenous.index("c")
+    for order in range(1, max_order + 1):
+        with capture_fd_stdout():
+            t0 = time.perf_counter()
+            tp = TaylorPerturbation(model, order).solve()
+            elapsed = time.perf_counter() - t0
+        risk = tp.coef(s=2)[ic] if order >= 2 else 0.0
+        res_style = "green" if tp.max_residual < 1e-10 else "bold red"
+        ptable.add_row(
+            str(order),
+            str(tp.exponents.shape[0]),
+            f"{1e3 * elapsed:.2f}",
+            f"[{res_style}]{tp.max_residual:.2e}[/{res_style}]",
+            f"{risk:.4e}",
+        )
+    console.print(ptable)
+
 
 if __name__ == "__main__":
-    main()
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 6)

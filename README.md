@@ -26,6 +26,8 @@ In addition to the standalone CLI binary, it provides a high-performance native 
    - [Basic Example](#basic-example)
    - [DynareModel Class](#dynaremodel-class)
    - [JacobianBlocks & Derivatives](#jacobianblocks--derivatives)
+   - [SSA Computation Tapes (`TapeFun`) & JAX Integration](#ssa-computation-tapes-tapefun--jax-integration)
+   - [Higher-Order Perturbation (experimental)](#higher-order-perturbation-experimental)
    - [Exception Handling & Source Locations](#exception-handling--source-locations)
 3. [Installation & Packaging](#3-installation--packaging)
    - [Conda / Prefix.dev](#conda--prefixdev)
@@ -97,8 +99,10 @@ pixi run compile
 # Run Python pytest test suite
 pixi run test
 
-# Run an interactive demo (parse RBC model, residuals, Jacobian validation)
+# Run an interactive demo (parse RBC model, residuals, Jacobian validation, TaylorPerturbation orders 1..6)
 pixi run python_demo
+# ...or up to a given perturbation order
+pixi run python_demo 10
 
 # Run all test suites via Meson (C++ CLI tests + Python tests)
 pixi run test-all
@@ -248,6 +252,51 @@ All evaluator methods accept inputs as either contiguous 1D NumPy arrays (`np.nd
   Evaluates static (steady-state) Jacobian $\partial F / \partial y$ as a 2D NumPy array of shape `(n_eq, n_endo)`.
 - `derivatives(endo_future, endo_present, endo_past, exo, exo_det, params) -> list[list[tuple[list[int], float]]]`
   Evaluates higher-order analytical derivatives in sparse coordinate (COO) format. The $k$-th element contains the list of non-zero entries for the $k$-th order tensor: `([eq, var_1, ..., var_k], value)`.
+
+### SSA Computation Tapes (`TapeFun`) & JAX Integration
+
+`TapeFun` lowers model equations and analytical derivative tensors into a domain-agnostic Single Static Assignment (SSA) instruction tape with Common Subexpression Elimination (CSE). A `TapeFun` can be evaluated directly in C++, iterated over in C++ or Python, optimized via constant folding and dead-code elimination, serialized to/from JSON, or compiled into a pure NumPy or JAX (`jax.jit`, `jax.jacrev`, `jax.vmap`) function:
+
+```python
+tf = dp.build_dynamic_tape(model, derivs_order=2)
+
+# Evaluate directly in C++
+out = tf(y_ss, y_ss, y_ss, e_ss, p_ss)
+
+# Or compile to a JAX-traceable function
+f_jax = tf.to_jax()
+```
+
+See [`doc/tape.md`](doc/tape.md) for the full guide, JSON format specification, and C++/Python API reference.
+
+### Higher-Order Perturbation (experimental)
+
+`TaylorPerturbation` computes a perturbation solution of arbitrary order with truncated power series (a C++ port of `dyno.experimental.tpsa`). The model equations are never differentiated symbolically: their expression trees are evaluated on truncated multivariate polynomials, and each order is obtained from a (block-triangular) generalized Sylvester equation. The decision rule is
+
+$$y_t = \bar y + g(w), \qquad w = (\hat x_{t-1}, u_t, \sigma)$$
+
+where $\hat x$ are the deviations of the state variables (endogenous variables appearing with a lag), $u_t$ the shocks and $\sigma$ the scale of future shocks.
+
+```python
+model = dp.DynareModel("RBC.mod", stochastic=True)
+tp = dp.TaylorPerturbation(model, order=3).solve()
+
+tp.states              # int64 ndarray of state variable indices
+tp.exponents           # (n_monomials, Nw) exponents of the monomials in w
+tp.coefficients        # (n_endo, n_monomials) coefficients of g on w-monomials
+tp.coef(x=[0], u=[0])  # coefficient vector of xhat_0 * u_0
+tp.coef(s=2)           # risk correction (sigma^2 term)
+tp.g(w)                # decision rule (levels) at w, shape (..., Nw) -> (..., n)
+tp.max_residual        # max residual after each order (check="solve" | "full" | "none")
+tp.second_order()      # SecondOrder(ybar, g_x, g_e, g_xx, g_xe, g_ee, g_ss)
+sim = tp.simulate(T=100, seed=0, pruned=False)  # or pruned=True with dyno installed
+```
+
+Constructor options: `ybar` (expansion point, default: values from the model context, refined by Newton steps unless `polish=False`), `params`, `Sigma` (default: from the `shocks` block), `states_only`, `sylvester` (`"implicit"` [default], `"block"`, `"block-schur"`, or `"schur"`), `first_order` (`"cyclic_reduction"` [default] or `"schur"`), `condense` (`True` [default]), `deterministic` (`False` [default]), `condense_static` (`"auto"` [default], `True`, or `False`), and `state_powers_dense_max` (`5000` [default]). `TaylorPerturbation` can also be constructed directly from a standalone `TapeFun` and exposes `dyno.experimental.tpsa`-compatible attributes (`K`, `Nw`, `mu`, `basis`, `is_w`, `C`, `endo`, `exo`) so it drops directly into `dyno.experimental.pruning.PrunedSimulator`.
+
+See [`doc/perturbation.md`](doc/perturbation.md) for the full guide, examples (including `TapeFun` JSON interchange, deterministic mode, simulation, and diagnostics), and API reference.
+
+For a quick timing check, `pixi run python_demo [max_order]` runs `scripts/python_demo.py`. The script has an RBC model built in, solves it at orders 1 to `max_order` (default 6), and prints a table. For each order, the table shows the number of monomials, the time to solve, and the largest residual. It uses the extension in `build/src`, so run `pixi run compile` first.
 
 ### Exception Handling & Source Locations
 
