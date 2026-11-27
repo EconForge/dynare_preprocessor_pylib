@@ -39,6 +39,7 @@
 #include "ExprNode.hh"
 #include "ModFile.hh"
 #include "ParsingDriver.hh"
+#include "Tape.hh"
 #include "WarningConsolidation.hh"
 
 using EvaluationException = MathEvaluationException;
@@ -176,6 +177,41 @@ public:
     return mod_file->dynamic_model.equations;
   }
 
+  [[nodiscard]] const std::vector<BinaryOpNode*>&
+  static_equations() const
+  {
+    return mod_file->static_model.equations;
+  }
+
+  [[nodiscard]] const std::vector<std::map<std::vector<int>, expr_t>>&
+  dynamic_derivatives() const
+  {
+    return mod_file->dynamic_model.derivatives;
+  }
+
+  [[nodiscard]] const std::vector<std::map<std::vector<int>, expr_t>>&
+  static_derivatives() const
+  {
+    return mod_file->static_model.derivatives;
+  }
+
+  [[nodiscard]] std::tuple<SymbolType, int, int>
+  dynamic_deriv_info(int deriv_id) const
+  {
+    const DynamicModel& dm = mod_file->dynamic_model;
+    SymbolType st = dm.getTypeByDerivID(deriv_id);
+    int tsid = dm.getTypeSpecificIDByDerivID(deriv_id);
+    int lag = (st == SymbolType::endogenous) ? dm.getLagByDerivID(deriv_id) : 0;
+    return {st, tsid, lag};
+  }
+
+  [[nodiscard]] std::pair<SymbolType, int>
+  static_deriv_info(int deriv_id) const
+  {
+    const StaticModel& sm = mod_file->static_model;
+    return {sm.getTypeByDerivID(deriv_id), sm.getTypeSpecificIDByDerivID(deriv_id)};
+  }
+
 private:
   std::unique_ptr<WarningConsolidation> warnings;
   std::unique_ptr<ParsingDriver> driver;
@@ -217,6 +253,16 @@ private:
       std::span<const double> exo_det,
       std::span<const double> params) const;
 };
+
+//! Build a TapeFun for the dynamic model F(y_{t+1}, y_t, y_{t-1}, exo, [exo_det], [params])
+[[nodiscard]] tape::TapeFun build_dynamic_tape(const DynareModel& model, int derivs_order = 0,
+                                               std::span<const double> folded_params = {},
+                                               bool include_labels = true);
+
+//! Build a TapeFun for the static model F_static(y, exo, [exo_det], [params])
+[[nodiscard]] tape::TapeFun build_static_tape(const DynareModel& model, int derivs_order = 0,
+                                              std::span<const double> folded_params = {},
+                                              bool include_labels = true);
 
 #endif
 

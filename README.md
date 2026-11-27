@@ -26,6 +26,7 @@ In addition to the standalone CLI binary, it provides a high-performance native 
    - [Basic Example](#basic-example)
    - [DynareModel Class](#dynaremodel-class)
    - [JacobianBlocks & Derivatives](#jacobianblocks--derivatives)
+   - [SSA Computation Tapes (`TapeFun`) & JAX Integration](#ssa-computation-tapes-tapefun--jax-integration)
    - [Higher-Order Perturbation (experimental)](#higher-order-perturbation-experimental)
    - [Exception Handling & Source Locations](#exception-handling--source-locations)
 3. [Installation & Packaging](#3-installation--packaging)
@@ -206,6 +207,22 @@ All evaluator methods accept inputs as either contiguous 1D NumPy arrays (`np.nd
   Evaluates static (steady-state) Jacobian $\partial F / \partial y$ as a 2D NumPy array of shape `(n_eq, n_endo)`.
 - `derivatives(endo_future, endo_present, endo_past, exo, exo_det, params) -> list[list[tuple[list[int], float]]]`
   Evaluates higher-order analytical derivatives in sparse coordinate (COO) format. The $k$-th element contains the list of non-zero entries for the $k$-th order tensor: `([eq, var_1, ..., var_k], value)`.
+
+### SSA Computation Tapes (`TapeFun`) & JAX Integration
+
+`TapeFun` lowers model equations and analytical derivative tensors into a domain-agnostic Single Static Assignment (SSA) instruction tape with Common Subexpression Elimination (CSE). A `TapeFun` can be evaluated directly in C++, iterated over in C++ or Python, optimized via constant folding and dead-code elimination, serialized to/from JSON, or compiled into a pure NumPy or JAX (`jax.jit`, `jax.jacrev`, `jax.vmap`) function:
+
+```python
+tf = dp.build_dynamic_tape(model, derivs_order=2)
+
+# Evaluate directly in C++
+out = tf(y_ss, y_ss, y_ss, e_ss, p_ss)
+
+# Or compile to a JAX-traceable function
+f_jax = tf.to_jax()
+```
+
+See [`doc/tape.md`](doc/tape.md) for the full guide, JSON format specification, and C++/Python API reference.
 
 ### Higher-Order Perturbation (experimental)
 

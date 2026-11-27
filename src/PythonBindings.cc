@@ -23,6 +23,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
@@ -33,6 +34,7 @@
 #include "DynLib.hh"
 #include "Exceptions.hh"
 #include "Perturbation.hh"
+#include "Tape.hh"
 
 namespace nb = nanobind;
 
@@ -95,6 +97,19 @@ to_numpy_2d(const std::vector<double>& vec, size_t rows, size_t cols)
   nb::capsule owner(ptr, [](void* p) noexcept { delete[] static_cast<double*>(p); });
   size_t shape[2] = {rows, cols};
   return nb::ndarray<nb::numpy, double, nb::ndim<2>>(ptr, 2, shape, owner).cast();
+}
+
+nb::object
+to_numpy_nd(const std::vector<double>& vec, const std::vector<int>& shape_in)
+{
+  size_t n = vec.size();
+  auto* ptr = new double[n];
+  std::copy(vec.begin(), vec.end(), ptr);
+  nb::capsule owner(ptr, [](void* p) noexcept { delete[] static_cast<double*>(p); });
+  std::vector<size_t> shape(shape_in.size());
+  for (size_t i = 0; i < shape_in.size(); i++)
+    shape[i] = static_cast<size_t>(shape_in[i]);
+  return nb::ndarray<nb::numpy, double>(ptr, shape.size(), shape.data(), owner).cast();
 }
 
 nb::object
@@ -629,7 +644,27 @@ NB_MODULE(_dynare_preprocessor, m)
            },
            nb::arg("endo_future"), nb::arg("endo_present"), nb::arg("endo_past"),
            nb::arg("exo"), nb::arg("exo_det"), nb::arg("params"),
-           "Evaluate higher-order derivatives in COO format");
+           "Evaluate higher-order derivatives in COO format")
+      .def("dynamic_tape",
+           [](const DynareModel& model, int derivs_order, nb::handle params, bool include_labels) {
+             if (params.is_none())
+               return build_dynamic_tape(model, derivs_order, {}, include_labels);
+             InputSpan s_params(params);
+             return build_dynamic_tape(model, derivs_order, s_params.span(), include_labels);
+           },
+           nb::arg("derivs_order") = 0, nb::arg("params") = nb::none(),
+           nb::arg("include_labels") = true,
+           "Build a TapeFun for the dynamic model equations (and optional analytical derivatives)")
+      .def("static_tape",
+           [](const DynareModel& model, int derivs_order, nb::handle params, bool include_labels) {
+             if (params.is_none())
+               return build_static_tape(model, derivs_order, {}, include_labels);
+             InputSpan s_params(params);
+             return build_static_tape(model, derivs_order, s_params.span(), include_labels);
+           },
+           nb::arg("derivs_order") = 0, nb::arg("params") = nb::none(),
+           nb::arg("include_labels") = true,
+           "Build a TapeFun for the static model equations (and optional analytical Jacobian)");
   // TaylorPerturbation class
   using perturbation::TaylorPerturbation;
   nb::class_<TaylorPerturbation>(
@@ -771,4 +806,420 @@ NB_MODULE(_dynare_preprocessor, m)
           },
           nb::arg("k"),
           "Coefficients (n, M_k) of E f(...) on the basis truncated at order k");
+
+  // TapeFun and supporting types
+  using tape::EvaluatedOutput;
+  using tape::InputSpec;
+  using tape::Node;
+  using tape::Opcode;
+  using tape::OutputSpec;
+  using tape::TapeFun;
+  using tape::TensorFormat;
+
+  nb::enum_<TensorFormat>(m, "TensorFormat")
+      .value("dense", TensorFormat::dense)
+      .value("sparse_coo", TensorFormat::sparse_coo)
+      .value("sparse_symmetric_coo", TensorFormat::sparse_symmetric_coo);
+
+  nb::enum_<Opcode>(m, "Opcode", nb::is_arithmetic())
+      .value("const_", Opcode::const_)
+      .value("in", Opcode::in)
+      .value("in_", Opcode::in)
+      .value("out", Opcode::out)
+      .value("steady_state", Opcode::steady_state)
+      .value("neg", Opcode::neg)
+      .value("exp", Opcode::exp)
+      .value("log", Opcode::log)
+      .value("log10", Opcode::log10)
+      .value("sqrt", Opcode::sqrt)
+      .value("cbrt", Opcode::cbrt)
+      .value("abs", Opcode::abs)
+      .value("sign", Opcode::sign)
+      .value("sin", Opcode::sin)
+      .value("cos", Opcode::cos)
+      .value("tan", Opcode::tan)
+      .value("asin", Opcode::asin)
+      .value("acos", Opcode::acos)
+      .value("atan", Opcode::atan)
+      .value("sinh", Opcode::sinh)
+      .value("cosh", Opcode::cosh)
+      .value("tanh", Opcode::tanh)
+      .value("asinh", Opcode::asinh)
+      .value("acosh", Opcode::acosh)
+      .value("atanh", Opcode::atanh)
+      .value("erf", Opcode::erf)
+      .value("erfc", Opcode::erfc)
+      .value("add", Opcode::add)
+      .value("sub", Opcode::sub)
+      .value("mul", Opcode::mul)
+      .value("div", Opcode::div)
+      .value("pow", Opcode::pow)
+      .value("pow_deriv", Opcode::pow_deriv)
+      .value("max", Opcode::max)
+      .value("min", Opcode::min)
+      .value("lt", Opcode::lt)
+      .value("gt", Opcode::gt)
+      .value("le", Opcode::le)
+      .value("ge", Opcode::ge)
+      .value("eq", Opcode::eq)
+      .value("ne", Opcode::ne)
+      .value("normcdf", Opcode::normcdf)
+      .value("normpdf", Opcode::normpdf);
+
+  auto cast_tensor_format = [](nb::handle h) -> TensorFormat {
+    if (nb::isinstance<TensorFormat>(h))
+      return nb::cast<TensorFormat>(h);
+    if (nb::isinstance<nb::str>(h))
+      return tape::tensor_format_from_string(nb::cast<std::string>(h));
+    throw nb::type_error("Expected TensorFormat or str");
+  };
+
+  auto cast_opcode = [](nb::handle h) -> Opcode {
+    if (nb::isinstance<Opcode>(h))
+      return nb::cast<Opcode>(h);
+    if (nb::isinstance<nb::int_>(h))
+      {
+        const int v = nb::cast<int>(h);
+        if (v < 0 || v > static_cast<int>(Opcode::normpdf))
+          throw nb::value_error("Invalid Opcode integer value");
+        return static_cast<Opcode>(v);
+      }
+    throw nb::type_error("Expected Opcode or int");
+  };
+
+  nb::class_<InputSpec>(m, "InputSpec")
+      .def(nb::init<std::string, std::vector<int>, std::vector<std::string>, bool>(),
+           nb::arg("name"), nb::arg("shape"),
+           nb::arg("symbols") = std::vector<std::string> {}, nb::arg("is_const") = false)
+      .def_rw("name", &InputSpec::name)
+      .def_rw("shape", &InputSpec::shape)
+      .def_rw("symbols", &InputSpec::symbols)
+      .def_rw("is_const", &InputSpec::is_const)
+      .def("flat_size", &InputSpec::flat_size)
+      .def("__eq__",
+           [](const InputSpec& a, nb::handle other) {
+             if (!other.is_valid() || other.is_none() || !nb::isinstance<InputSpec>(other))
+               return false;
+             return a == nb::cast<const InputSpec&>(other);
+           },
+           nb::arg("other").none())
+      .def("__repr__", [](const InputSpec& s) {
+        return "InputSpec(name='" + s.name + "', size=" + std::to_string(s.flat_size()) + ")";
+      });
+
+  nb::class_<OutputSpec>(m, "OutputSpec")
+      .def(
+          "__init__",
+          [cast_tensor_format](OutputSpec* self, std::string name, std::vector<int> shape,
+                               nb::handle format, std::vector<int> symmetric_axes) {
+            new (self) OutputSpec {std::move(name), std::move(shape), cast_tensor_format(format),
+                                   std::move(symmetric_axes)};
+          },
+          nb::arg("name"), nb::arg("shape"), nb::arg("format") = TensorFormat::dense,
+          nb::arg("symmetric_axes") = std::vector<int> {})
+      .def_rw("name", &OutputSpec::name)
+      .def_rw("shape", &OutputSpec::shape)
+      .def_rw("format", &OutputSpec::format)
+      .def_rw("symmetric_axes", &OutputSpec::symmetric_axes)
+      .def("flat_size", &OutputSpec::flat_size)
+      .def("__eq__",
+           [](const OutputSpec& a, nb::handle other) {
+             if (!other.is_valid() || other.is_none() || !nb::isinstance<OutputSpec>(other))
+               return false;
+             return a == nb::cast<const OutputSpec&>(other);
+           },
+           nb::arg("other").none())
+      .def("__repr__", [](const OutputSpec& s) {
+        return "OutputSpec(name='" + s.name + "', format='" + std::string(tape::to_string(s.format))
+               + "')";
+      });
+
+  nb::class_<Node>(m, "TapeNode")
+      .def(
+          "__init__",
+          [cast_opcode](Node* self, int id, nb::handle op, double value, int group, int a, int b,
+                        int c, std::optional<std::vector<int>> coords, std::string label) {
+            new (self) Node {id,
+                             cast_opcode(op),
+                             value,
+                             group,
+                             a,
+                             b,
+                             c,
+                             coords ? std::move(*coords) : std::vector<int> {},
+                             std::move(label)};
+          },
+          nb::arg("id") = 0, nb::arg("op") = Opcode::const_, nb::arg("value") = 0.0,
+          nb::arg("group") = 0, nb::arg("a") = -1, nb::arg("b") = -1, nb::arg("c") = -1,
+          nb::arg("coords") = nb::none(), nb::arg("label") = "")
+      .def_rw("id", &Node::id)
+      .def_rw("op", &Node::op)
+      .def_rw("value", &Node::value)
+      .def_rw("group", &Node::group)
+      .def_rw("a", &Node::a)
+      .def_rw("b", &Node::b)
+      .def_rw("c", &Node::c)
+      .def_rw("coords", &Node::coords)
+      .def_rw("label", &Node::label)
+      .def_prop_ro("op_name",
+                   [](const Node& n) { return std::string(tape::to_string(n.op)); })
+      .def("__eq__",
+           [](const Node& a, nb::handle other) {
+             if (!other.is_valid() || other.is_none() || !nb::isinstance<Node>(other))
+               return false;
+             return a == nb::cast<const Node&>(other);
+           },
+           nb::arg("other").none())
+      .def("__repr__", [](const Node& n) {
+        return "TapeNode(id=" + std::to_string(n.id) + ", op='"
+               + std::string(tape::to_string(n.op)) + "')";
+      });
+
+  nb::class_<EvaluatedOutput>(m, "EvaluatedOutput")
+      .def(
+          "__init__",
+          [cast_tensor_format](EvaluatedOutput* self, std::string name, nb::handle format,
+                               std::vector<int> shape, std::vector<int> symmetric_axes,
+                               std::vector<std::vector<int>> coords, nb::handle values) {
+            InputSpan s_vals(values);
+            std::vector<double> vals(s_vals.data, s_vals.data + s_vals.size);
+            new (self) EvaluatedOutput {std::move(name),           cast_tensor_format(format),
+                                        std::move(shape),          std::move(symmetric_axes),
+                                        std::move(coords),         std::move(vals)};
+          },
+          nb::arg("name"), nb::arg("format"), nb::arg("shape"), nb::arg("symmetric_axes"),
+          nb::arg("coords"), nb::arg("values"))
+      .def_rw("name", &EvaluatedOutput::name)
+      .def_rw("format", &EvaluatedOutput::format)
+      .def_rw("shape", &EvaluatedOutput::shape)
+      .def_rw("symmetric_axes", &EvaluatedOutput::symmetric_axes)
+      .def_rw("coords", &EvaluatedOutput::coords)
+      .def_prop_rw(
+          "values", [](const EvaluatedOutput& o) { return to_numpy_1d(o.values); },
+          [](EvaluatedOutput& o, nb::handle values) {
+            InputSpan s(values);
+            o.values.assign(s.data, s.data + s.size);
+          })
+      .def("to_dense",
+           [](const EvaluatedOutput& o) { return to_numpy_nd(o.to_dense(), o.shape); })
+      .def("__repr__", [](const EvaluatedOutput& o) {
+        return "EvaluatedOutput(name='" + o.name + "', format='"
+               + std::string(tape::to_string(o.format)) + "', nnz=" + std::to_string(o.values.size())
+               + ")";
+      });
+
+  auto evaluate_tapefun = [](const TapeFun& tf, nb::args args, bool dense, bool unpack_single,
+                             nb::handle steady_state) -> nb::object {
+    std::vector<InputSpan> spans;
+    spans.reserve(args.size());
+    for (nb::handle h : args)
+      spans.emplace_back(h);
+    std::vector<std::span<const double>> span_views;
+    span_views.reserve(spans.size());
+    for (const auto& s : spans)
+      span_views.push_back(s.span());
+
+    std::optional<InputSpan> ss_span;
+    std::span<const double> ss_view;
+    if (!steady_state.is_none())
+      {
+        ss_span.emplace(steady_state);
+        ss_view = ss_span->span();
+      }
+
+    auto outs = tf.evaluate(span_views, ss_view);
+    nb::dict result;
+    for (const auto& o : outs)
+      {
+        if (dense)
+          result[o.name.c_str()] = to_numpy_nd(o.to_dense(), o.shape);
+        else
+          result[o.name.c_str()] = nb::cast(o);
+      }
+    if (unpack_single && outs.size() == 1)
+      return result[outs[0].name.c_str()];
+    return result;
+  };
+
+  nb::class_<TapeFun>(m, "TapeFun")
+      .def(
+          "__init__",
+          [](TapeFun* self, std::optional<std::vector<InputSpec>> inputs,
+             std::optional<std::vector<OutputSpec>> outputs,
+             std::optional<std::vector<Node>> nodes) {
+            if (!inputs && !outputs && !nodes)
+              new (self) TapeFun();
+            else
+              new (self) TapeFun(inputs ? std::move(*inputs) : std::vector<InputSpec> {},
+                                 outputs ? std::move(*outputs) : std::vector<OutputSpec> {},
+                                 nodes ? std::move(*nodes) : std::vector<Node> {});
+          },
+          nb::arg("inputs") = nb::none(), nb::arg("outputs") = nb::none(),
+          nb::arg("nodes") = nb::none())
+      .def_rw("inputs", &TapeFun::inputs)
+      .def_rw("outputs", &TapeFun::outputs)
+      .def_prop_ro("nodes", &TapeFun::nodes)
+      .def(
+          "add_input",
+          [](TapeFun& tf, std::string name, std::vector<int> shape,
+             std::vector<std::string> symbols, bool is_const) {
+            return tf.add_input(
+                {std::move(name), std::move(shape), std::move(symbols), is_const});
+          },
+          nb::arg("name"), nb::arg("shape"), nb::arg("symbols") = std::vector<std::string> {},
+          nb::arg("is_const") = false, "Register an input group and return its group index")
+      .def(
+          "add_output",
+          [cast_tensor_format](TapeFun& tf, std::string name, std::vector<int> shape,
+                               nb::handle format, std::vector<int> symmetric_axes) {
+            return tf.add_output({std::move(name), std::move(shape), cast_tensor_format(format),
+                                  std::move(symmetric_axes)});
+          },
+          nb::arg("name"), nb::arg("shape"), nb::arg("format") = TensorFormat::dense,
+          nb::arg("symmetric_axes") = std::vector<int> {},
+          "Register an output tensor and return its group index")
+      .def("emit_const", &TapeFun::emit_const, nb::arg("value"),
+           "Append a constant literal node and return its node ID")
+      .def("emit_in", &TapeFun::emit_in, nb::arg("group"), nb::arg("elem_idx"),
+           nb::arg("label") = "", "Append an input load node and return its node ID")
+      .def(
+          "emit_op",
+          [cast_opcode](TapeFun& tf, nb::handle op, int a, int b, int c) {
+            return tf.emit_op(cast_opcode(op), a, b, c);
+          },
+          nb::arg("op"), nb::arg("a"), nb::arg("b") = -1, nb::arg("c") = -1,
+          "Append an unary/binary/trinary operation node and return its node ID")
+      .def("emit_out", &TapeFun::emit_out, nb::arg("group"), nb::arg("coords"), nb::arg("src_id"),
+           nb::arg("label") = "", "Append an output store node and return its node ID")
+      .def("__len__", &TapeFun::size)
+      .def("__getitem__",
+           [](const TapeFun& tf, ptrdiff_t i) {
+             const ptrdiff_t n = static_cast<ptrdiff_t>(tf.size());
+             if (i < 0)
+               i += n;
+             if (i < 0 || i >= n)
+               throw nb::index_error("TapeFun index out of range");
+             return tf[static_cast<size_t>(i)];
+           })
+      .def("__iter__",
+           [](const TapeFun& tf) {
+             nb::list lst;
+             for (const auto& node : tf)
+               lst.append(nb::cast(node));
+             return nb::iter(lst);
+           })
+      .def("max_id", &TapeFun::max_id)
+      .def("evaluate", evaluate_tapefun, nb::arg("args"), nb::arg("dense") = true,
+           nb::arg("unpack_single") = true, nb::arg("steady_state") = nb::none(),
+           "Evaluate the TapeFun in C++ and return output array(s)")
+      .def("__call__", evaluate_tapefun, nb::arg("args"), nb::arg("dense") = true,
+           nb::arg("unpack_single") = true, nb::arg("steady_state") = nb::none())
+      .def("eliminate_dead_code", &TapeFun::eliminate_dead_code,
+           "Remove nodes that do not contribute to any output")
+      .def(
+          "fold_constants",
+          [](TapeFun& tf, std::optional<std::map<int, std::vector<double>>> const_inputs) {
+            if (const_inputs)
+              tf.fold_constants(*const_inputs);
+            else
+              tf.fold_constants({});
+          },
+          nb::arg("const_inputs") = nb::none(),
+          "Substitute constant input groups, fold constant expressions, and prune dead code")
+      .def("compact", &TapeFun::compact, "Renumber node IDs contiguously from 0 to len(self) - 1")
+      .def("to_dict",
+           [](const TapeFun& tf) {
+             nb::object json_mod = nb::module_::import_("json");
+             return json_mod.attr("loads")(tf.to_json(false));
+           },
+           "Convert the TapeFun to a plain JSON-compatible Python dict")
+      .def_static(
+          "from_dict",
+          [](nb::handle data) {
+            if (!nb::isinstance<nb::dict>(data))
+              throw nb::value_error("TapeFun.from_dict: expected a JSON object");
+            nb::object json_mod = nb::module_::import_("json");
+            // Normalize any Python float NaN/Inf values into RFC 8259 string tokens before parsing
+            nb::object tape_mod = nb::module_::import_("dynare_preprocessor.tape");
+            nb::str s = nb::cast<nb::str>(tape_mod.attr("_dict_to_json_str")(data));
+            return TapeFun::from_json(s.c_str());
+          },
+          nb::arg("data"), "Construct a TapeFun from a JSON-compatible Python dict")
+      .def("to_json", &TapeFun::to_json, nb::arg("pretty") = true,
+           "Serialize the TapeFun to RFC 8259 JSON")
+      .def_static(
+          "from_json",
+          [](nb::handle json_obj) {
+            if (nb::isinstance<nb::str>(json_obj))
+              {
+                std::string s = nb::cast<std::string>(json_obj);
+                return TapeFun::from_json(s);
+              }
+            if (nb::isinstance<nb::bytes>(json_obj))
+              {
+                nb::bytes b = nb::cast<nb::bytes>(json_obj);
+                return TapeFun::from_json(std::string_view(b.c_str(), b.size()));
+              }
+            throw nb::type_error("TapeFun.from_json: expected str or bytes");
+          },
+          nb::arg("json_str"), "Parse a TapeFun from a JSON string or UTF-8 bytes")
+      .def("to_python",
+           [](nb::handle self, bool dense, bool unpack_single, nb::handle steady_state) {
+             nb::object tape_mod = nb::module_::import_("dynare_preprocessor.tape");
+             return tape_mod.attr("tape_to_python")(
+                 self, nb::arg("dense") = dense, nb::arg("unpack_single") = unpack_single,
+                 nb::arg("steady_state") = steady_state);
+           },
+           nb::arg("dense") = true, nb::arg("unpack_single") = true,
+           nb::arg("steady_state") = nb::none(),
+           "Compile this TapeFun into a flat pure-Python scalar callable")
+      .def("to_jax",
+           [](nb::handle self, bool dense, bool unpack_single, nb::handle steady_state) {
+             nb::object tape_mod = nb::module_::import_("dynare_preprocessor.tape");
+             return tape_mod.attr("tape_to_jax")(
+                 self, nb::arg("dense") = dense, nb::arg("unpack_single") = unpack_single,
+                 nb::arg("steady_state") = steady_state);
+           },
+           nb::arg("dense") = true, nb::arg("unpack_single") = true,
+           nb::arg("steady_state") = nb::none(),
+           "Construct a JAX-traceable callable from this TapeFun")
+      .def("to_numpy",
+           [](nb::handle self, bool dense, bool unpack_single, nb::handle steady_state,
+              nb::handle batch_axis) {
+             nb::object tape_mod = nb::module_::import_("dynare_preprocessor.tape");
+             return tape_mod.attr("tape_to_numpy")(
+                 self, nb::arg("dense") = dense, nb::arg("unpack_single") = unpack_single,
+                 nb::arg("steady_state") = steady_state, nb::arg("batch_axis") = batch_axis);
+           },
+           nb::arg("dense") = true, nb::arg("unpack_single") = true,
+           nb::arg("steady_state") = nb::none(), nb::arg("batch_axis") = nb::none(),
+           "Construct a vectorized NumPy callable from this TapeFun")
+      .def("to_string", &TapeFun::to_string, "Human-readable summary and instruction listing")
+      .def("__str__", &TapeFun::to_string)
+      .def("__repr__", &TapeFun::to_string);
+
+  m.def(
+      "build_dynamic_tape",
+      [](const DynareModel& model, int derivs_order, nb::handle params, bool include_labels) {
+        if (params.is_none())
+          return build_dynamic_tape(model, derivs_order, {}, include_labels);
+        InputSpan s_params(params);
+        return build_dynamic_tape(model, derivs_order, s_params.span(), include_labels);
+      },
+      nb::arg("model"), nb::arg("derivs_order") = 0, nb::arg("params") = nb::none(),
+      nb::arg("include_labels") = true,
+      "Build a TapeFun for the dynamic model equations (and optional analytical derivatives)");
+
+  m.def(
+      "build_static_tape",
+      [](const DynareModel& model, int derivs_order, nb::handle params, bool include_labels) {
+        if (params.is_none())
+          return build_static_tape(model, derivs_order, {}, include_labels);
+        InputSpan s_params(params);
+        return build_static_tape(model, derivs_order, s_params.span(), include_labels);
+      },
+      nb::arg("model"), nb::arg("derivs_order") = 0, nb::arg("params") = nb::none(),
+      nb::arg("include_labels") = true,
+      "Build a TapeFun for the static model equations (and optional analytical Jacobian)");
 }
+

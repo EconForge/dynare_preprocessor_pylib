@@ -229,6 +229,7 @@ if not build_library.disabled()
         '_dynare_preprocessor',
         'DynLib.cc',
         'Perturbation.cc',
+        'Tape.cc',
         'PythonBindings.cc',
         nb_combined_cpp,
         include_directories : [preprocessor_incdir, nanobind_inc],
@@ -244,6 +245,12 @@ if not build_library.disabled()
       configure_file(
         input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / '__init__.py',
         output : '__init__.py',
+        build_subdir : 'dynare_preprocessor',
+        copy : true
+      )
+      configure_file(
+        input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / 'tape.py',
+        output : 'tape.py',
         build_subdir : 'dynare_preprocessor',
         copy : true
       )
