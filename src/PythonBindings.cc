@@ -667,17 +667,44 @@ NB_MODULE(_dynare_preprocessor, m)
            "Build a TapeFun for the static model equations (and optional analytical Jacobian)");
   // TaylorPerturbation class
   using perturbation::TaylorPerturbation;
+  auto parse_condense_static = [](nb::handle h) -> std::string {
+    if (nb::isinstance<nb::bool_>(h))
+      return nb::cast<bool>(h) ? "true" : "false";
+    if (nb::isinstance<nb::str>(h))
+      {
+        std::string s = nb::cast<std::string>(h);
+        if (s == "auto" || s == "true" || s == "false")
+          return s;
+        throw nb::value_error("condense_static must be 'auto', True, or False");
+      }
+    throw nb::type_error("condense_static must be 'auto', True, or False");
+  };
+  auto parse_check = [](nb::handle h) -> std::string {
+    if (nb::isinstance<nb::bool_>(h))
+      return nb::cast<bool>(h) ? "full" : "none";
+    if (nb::isinstance<nb::str>(h))
+      {
+        std::string s = nb::cast<std::string>(h);
+        if (s == "solve" || s == "full" || s == "none")
+          return s;
+        throw nb::value_error("check must be 'solve', 'full', True, or False");
+      }
+    throw nb::type_error("check must be 'solve', 'full', True, or False");
+  };
   nb::class_<TaylorPerturbation>(
       m, "TaylorPerturbation",
       "Perturbation solution of arbitrary order, computed with truncated power series.\n\n"
-      "The decision rule is y_t = ybar + g(w), w = (xhat_{t-1}, u_t, sigma), where xhat are\n"
-      "the deviations of the state variables (endogenous variables appearing with a lag),\n"
-      "u_t the shocks and sigma the scale of future shocks.")
+      "The decision rule is y_t = ybar + g(w), w = (xhat_{t-1}, u_t, sigma) (or w = xhat_{t-1}\n"
+      "when deterministic=True), where xhat are the deviations of the state variables\n"
+      "(endogenous variables appearing with a lag), u_t the shocks and sigma the scale of\n"
+      "future shocks.")
       .def(
           "__init__",
-          [](TaylorPerturbation* self, const DynareModel& model, int order, nb::handle ybar,
-             nb::handle params, nb::handle Sigma, bool polish, bool states_only,
-             const std::string& sylvester) {
+          [parse_condense_static](TaylorPerturbation* self, const DynareModel& model, int order,
+                                  nb::handle ybar, nb::handle params, nb::handle Sigma, bool polish,
+                                  bool states_only, const std::string& sylvester,
+                                  const std::string& first_order, bool condense, bool deterministic,
+                                  nb::handle condense_static, int state_powers_dense_max) {
             std::optional<std::vector<double>> ybar_v, params_v;
             if (!ybar.is_none())
               {
@@ -693,26 +720,77 @@ NB_MODULE(_dynare_preprocessor, m)
             if (!Sigma.is_none())
               Sigma_m = from_array_like_2d(Sigma, "Sigma");
             new (self) TaylorPerturbation(model, order, std::move(ybar_v), std::move(params_v),
-                                          std::move(Sigma_m), polish, states_only, sylvester);
+                                          std::move(Sigma_m), polish, states_only, sylvester,
+                                          first_order, condense, deterministic,
+                                          parse_condense_static(condense_static),
+                                          state_powers_dense_max);
           },
           nb::arg("model"), nb::arg("order"), nb::arg("ybar") = nb::none(),
           nb::arg("params") = nb::none(), nb::arg("Sigma") = nb::none(),
           nb::arg("polish") = true, nb::arg("states_only") = true,
-          nb::arg("sylvester") = "block",
-          "Set up the problem. ybar: expansion point (default: values from the model context);\n"
+          nb::arg("sylvester") = "implicit",
+          nb::arg("first_order") = "cyclic_reduction",
+          nb::arg("condense") = true,
+          nb::arg("deterministic") = false,
+          nb::arg("condense_static") = "auto",
+          nb::arg("state_powers_dense_max") = perturbation::kStatePowersDenseMax,
+          "Set up the problem from a DynareModel.\n"
+          "ybar: expansion point (default: values from the model context);\n"
           "params: parameter values (default: from the context); Sigma: shock covariance\n"
           "(default: from the shocks block); polish: Newton steps on ybar first;\n"
           "states_only: g depends only on the endogenous variables that appear with a lag;\n"
-          "sylvester: 'block' (block-triangular solve) or 'schur' (full Schur solve).")
+          "sylvester: 'implicit' (default, matrix-free), 'block', 'block-schur', or 'schur';\n"
+          "first_order: 'cyclic_reduction' (SDA) or 'schur' (companion Schur);\n"
+          "condense: whether to condense auxiliary lag states before solving;\n"
+          "deterministic: solve the deterministic perturbation in xhat only (no shocks/sigma);\n"
+          "condense_static: 'auto', True, or False (Schur-complement static variable elimination);\n"
+          "state_powers_dense_max: degree-j monomial threshold above which StatePowers uses GMRES.")
+      .def(
+          "__init__",
+          [parse_condense_static](TaylorPerturbation* self, const tape::TapeFun& tape_fun,
+                                  int order, nb::handle ybar, nb::handle params, nb::handle Sigma,
+                                  bool polish, bool states_only, const std::string& sylvester,
+                                  const std::string& first_order, bool condense, bool deterministic,
+                                  nb::handle condense_static, int state_powers_dense_max) {
+            InputSpan ys(ybar);
+            std::vector<double> ybar_v(ys.data, ys.data + ys.size);
+            std::optional<std::vector<double>> params_v;
+            if (!params.is_none())
+              {
+                InputSpan ps(params);
+                params_v.emplace(ps.data, ps.data + ps.size);
+              }
+            std::optional<perturbation::Matrix> Sigma_m;
+            if (!Sigma.is_none())
+              Sigma_m = from_array_like_2d(Sigma, "Sigma");
+            new (self) TaylorPerturbation(tape_fun, order, std::move(ybar_v), std::move(params_v),
+                                          std::move(Sigma_m), polish, states_only, sylvester,
+                                          first_order, condense, deterministic,
+                                          parse_condense_static(condense_static),
+                                          state_powers_dense_max);
+          },
+          nb::arg("tape"), nb::arg("order"), nb::arg("ybar"),
+          nb::arg("params") = nb::none(), nb::arg("Sigma") = nb::none(),
+          nb::arg("polish") = true, nb::arg("states_only") = true,
+          nb::arg("sylvester") = "implicit",
+          nb::arg("first_order") = "cyclic_reduction",
+          nb::arg("condense") = true,
+          nb::arg("deterministic") = false,
+          nb::arg("condense_static") = "auto",
+          nb::arg("state_powers_dense_max") = perturbation::kStatePowersDenseMax,
+          "Set up the problem directly from a standalone TapeFun (e.g. built in Python or\n"
+          "imported from JSON) whose inputs follow the standard dynamic model layout.")
       .def(
           "solve",
-          [](nb::handle self, bool check) {
-            nb::cast<TaylorPerturbation&>(self).solve(check);
+          [parse_check](nb::handle self, nb::handle check) {
+            nb::cast<TaylorPerturbation&>(self).solve(parse_check(check));
             return nb::borrow(self);
           },
-          nb::arg("check") = true,
-          "Solve order by order and return self. With check, the degree-k residual is\n"
-          "recomputed after each order and its maximum stored in max_residual.")
+          nb::arg("check") = "solve",
+          "Solve order by order and return self. `check` controls residual verification:\n"
+          "  'solve' (default): cheap check on the linear system |A C_k + B C_k S_k + R_k|;\n"
+          "  'full' / True: recompute the full degree-k residual(k) after each solve;\n"
+          "  'none' / False: skip residual checking.")
       .def_ro("order", &TaylorPerturbation::K)
       .def_ro("n", &TaylorPerturbation::n)
       .def_ro("m", &TaylorPerturbation::m)
@@ -722,13 +800,28 @@ NB_MODULE(_dynare_preprocessor, m)
       .def_ro("max_residual", &TaylorPerturbation::max_residual)
       .def_ro("timings", &TaylorPerturbation::timings)
       .def_ro("unknowns", &TaylorPerturbation::unknowns)
+      .def_ro("gmres_iterations", &TaylorPerturbation::gmres_iterations)
       .def_ro("solved", &TaylorPerturbation::solved)
+      .def_ro("sylvester", &TaylorPerturbation::sylvester_method)
+      .def_ro("first_order_solver", &TaylorPerturbation::first_order_solver)
+      .def_ro("condense_states", &TaylorPerturbation::condense_states)
+      .def_ro("deterministic", &TaylorPerturbation::deterministic)
+      .def_prop_ro("condense_static",
+                   [](const TaylorPerturbation& tp) -> nb::object {
+                     if (tp.condense_static == "true")
+                       return nb::bool_(true);
+                     if (tp.condense_static == "false")
+                       return nb::bool_(false);
+                     return nb::str(tp.condense_static.c_str());
+                   })
       .def_prop_ro("ybar", [](const TaylorPerturbation& tp) { return to_numpy_1d(tp.ybar); })
       .def_prop_ro("Sigma", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.Sigma); })
       .def_prop_ro("f_p", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.f_p); })
       .def_prop_ro("f_0", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.f_0); })
       .def_prop_ro("f_m", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.f_m); })
       .def_prop_ro("f_e", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.f_e); })
+      .def_prop_ro("C", [](const TaylorPerturbation& tp) { return to_numpy_matrix(tp.C); },
+                   "Full coefficient matrix (n, M) on the complete z-basis")
       .def_prop_ro(
           "exponents",
           [](const TaylorPerturbation& tp) {
@@ -756,6 +849,15 @@ NB_MODULE(_dynare_preprocessor, m)
           "coef",
           [](const TaylorPerturbation& tp, const std::vector<int>& x, const std::vector<int>& u,
              int s) {
+            if (s < 0)
+              throw nb::value_error("sigma power must be non-negative");
+            if (tp.deterministic)
+              {
+                if (!u.empty())
+                  throw nb::value_error("deterministic solution has no shock variables");
+                if (s != 0)
+                  throw nb::value_error("deterministic solution has no sigma variable");
+              }
             std::vector<int> e(tp.basis->nvars, 0);
             for (int i : x)
               {
@@ -769,7 +871,8 @@ NB_MODULE(_dynare_preprocessor, m)
                   throw nb::index_error("shock index out of range");
                 e[tp.nx + i]++;
               }
-            e[tp.i_sigma] += s;
+            if (!tp.deterministic)
+              e[tp.i_sigma] += s;
             int deg = s + static_cast<int>(x.size() + u.size());
             if (deg > tp.K)
               throw nb::value_error("monomial degree exceeds the order of the solution");
@@ -805,7 +908,42 @@ NB_MODULE(_dynare_preprocessor, m)
             return to_numpy_matrix(tp.residual(k));
           },
           nb::arg("k"),
-          "Coefficients (n, M_k) of E f(...) on the basis truncated at order k");
+          "Coefficients (n, M_k) of E f(...) on the basis truncated at order k")
+      .def(
+          "linear_operator",
+          [](const TaylorPerturbation& tp, int k) {
+            if (k < 1 || k > tp.K)
+              throw nb::value_error("invalid order");
+            auto [S, idx] = tp.linear_operator(k);
+            return nb::make_tuple(to_numpy_matrix(perturbation::RowMatrix(S)), idx);
+          },
+          nb::arg("k"),
+          "Return (S_k, w_indices) for the degree-k linear operator on w-monomials");
+
+  m.def(
+      "solve_quadratic",
+      [](nb::handle A0, nb::handle A1, nb::handle A2, const std::string& method, bool condense) {
+        perturbation::Matrix m0 = from_array_like_2d(A0, "A0");
+        perturbation::Matrix m1 = from_array_like_2d(A1, "A1");
+        perturbation::Matrix m2 = from_array_like_2d(A2, "A2");
+        perturbation::Matrix X = perturbation::solve_quadratic(m0, m1, m2, method, condense);
+        return to_numpy_matrix(perturbation::RowMatrix(X));
+      },
+      nb::arg("A0"), nb::arg("A1"), nb::arg("A2"),
+      nb::arg("method") = "cyclic_reduction", nb::arg("condense") = true,
+      "Solve the matrix quadratic equation A2 X^2 + A1 X + A0 = 0");
+
+  m.def(
+      "solve_quadratic_cyclic_reduction",
+      [](nb::handle A0, nb::handle A1, nb::handle A2) {
+        perturbation::Matrix m0 = from_array_like_2d(A0, "A0");
+        perturbation::Matrix m1 = from_array_like_2d(A1, "A1");
+        perturbation::Matrix m2 = from_array_like_2d(A2, "A2");
+        perturbation::Matrix X = perturbation::solve_quadratic_cyclic_reduction(m0, m1, m2);
+        return to_numpy_matrix(perturbation::RowMatrix(X));
+      },
+      nb::arg("A0"), nb::arg("A1"), nb::arg("A2"),
+      "Solve A2 X^2 + A1 X + A0 = 0 via Mobius-shifted Cyclic Reduction (SDA)");
 
   // TapeFun and supporting types
   using tape::EvaluatedOutput;
@@ -1222,4 +1360,3 @@ NB_MODULE(_dynare_preprocessor, m)
       nb::arg("include_labels") = true,
       "Build a TapeFun for the static model equations (and optional analytical Jacobian)");
 }
-

@@ -15,7 +15,10 @@ from dynare_preprocessor import (
     DynareModel,
     EvaluationException,
     ModelSemanticException,
+    TapeFun,
     TaylorPerturbation,
+    solve_quadratic,
+    solve_quadratic_cyclic_reduction,
 )
 
 MODFILES = os.path.join(os.path.dirname(__file__), "modfiles")
@@ -61,6 +64,8 @@ def euler_residual(model, tp, w, order, nq=8):
 
 
 def test_dimensions(rbc, tp3):
+    assert tp3.first_order_solver == "cyclic_reduction"
+    assert tp3.condense_states is True
     assert tp3.n == len(rbc.endogenous)
     assert tp3.m == len(rbc.exogenous)
     assert [rbc.endogenous[s] for s in tp3.states] == ["k", "a"]
@@ -103,9 +108,10 @@ def test_steady_state_and_decision_rule(rbc, tp3):
 
 
 @pytest.mark.parametrize("states_only", [False, True])
-@pytest.mark.parametrize("sylvester", ["schur", "block"])
+@pytest.mark.parametrize("sylvester", ["implicit", "block", "block-schur", "schur"])
 def test_solver_variants_agree(rbc, tp3, states_only, sylvester):
-    tp = TaylorPerturbation(rbc, 3, states_only=states_only, sylvester=sylvester).solve()
+    tp = TaylorPerturbation(rbc, 3, states_only=states_only, sylvester=sylvester).solve(check="full")
+    assert tp.sylvester == sylvester
     assert tp.max_residual < 1e-12
     pos = {s: p for p, s in enumerate(tp.states)}
     rng = np.random.default_rng(0)
@@ -164,6 +170,8 @@ def test_errors(rbc):
     with pytest.raises(ModelSemanticException):
         TaylorPerturbation(rbc, 2, sylvester="nope")
     with pytest.raises(ModelSemanticException):
+        TaylorPerturbation(rbc, 2, first_order="nope")
+    with pytest.raises(ModelSemanticException):
         TaylorPerturbation(rbc, 2, ybar=[1.0, 2.0])
     tp = TaylorPerturbation(rbc, 2)
     with pytest.raises(ValueError):
@@ -197,3 +205,203 @@ def test_errors(rbc):
     )
     with pytest.raises(EvaluationException, match="Blanchard-Kahn"):
         TaylorPerturbation(explosive, 2).solve()
+
+
+@pytest.mark.parametrize("model_name", ["RBC.mod", "fs2000.mod", "Gali_2015.mod"])
+def test_solve_quadratic_direct(model_name):
+    model = load(model_name)
+    tp = TaylorPerturbation(model, 1).solve()
+    A0, A1, A2 = tp.f_m, tp.f_0, tp.f_p
+    n = A0.shape[0]
+
+    # Reference X from TaylorPerturbation
+    X_ref = np.zeros((n, n))
+    X_ref[:, tp.states] = tp.coefficients[:, 1 : 1 + tp.nx]
+
+    # Test standalone solve_quadratic_cyclic_reduction
+    X_cr = solve_quadratic_cyclic_reduction(A0, A1, A2)
+    assert np.allclose(X_cr, X_ref, atol=1e-11)
+    res_cr = np.abs(A0 + A1 @ X_cr + A2 @ X_cr @ X_cr).max()
+    assert res_cr < 1e-11
+
+    # Test all method and condense combinations in solve_quadratic
+    for method in ["cyclic_reduction", "schur"]:
+        for condense in [True, False]:
+            X = solve_quadratic(A0, A1, A2, method=method, condense=condense)
+            assert np.allclose(X, X_ref, atol=1e-11)
+            res = np.abs(A0 + A1 @ X + A2 @ X @ X).max()
+            assert res < 1e-11
+
+
+@pytest.mark.parametrize("first_order", ["cyclic_reduction", "schur"])
+@pytest.mark.parametrize("condense", [True, False])
+def test_first_order_solver_variants(first_order, condense):
+    model = load("fs2000.mod")
+    tp = TaylorPerturbation(model, 2, first_order=first_order, condense=condense).solve()
+    assert tp.first_order_solver == ("schur" if first_order == "schur" else "cyclic_reduction")
+    assert tp.condense_states == condense
+    assert tp.max_residual < 1e-12
+
+
+@pytest.mark.parametrize("order", [2, 3])
+@pytest.mark.parametrize("sylvester", ["implicit", "block", "block-schur", "schur"])
+def test_higher_order_condensation_agrees(order, sylvester):
+    model = load("fs2000.mod")
+    tp_cond = TaylorPerturbation(model, order, condense=True, sylvester=sylvester).solve(check="full")
+    tp_uncond = TaylorPerturbation(model, order, condense=False, sylvester=sylvester).solve(check="full")
+
+    assert tp_cond.max_residual < 1e-12
+    assert tp_uncond.max_residual < 1e-12
+    assert np.allclose(tp_cond.coefficients, tp_uncond.coefficients, atol=1e-13)
+
+
+def test_auxiliary_lag_condensation():
+    model = load("bkk.mod")
+    tp_uncond = TaylorPerturbation(model, 1, condense=False)
+    assert tp_uncond.nx == 20  # 10 core + 10 auxiliary lag shifts
+
+    tp_cond = TaylorPerturbation(model, 1, condense=True).solve()
+    assert tp_cond.nx == 10  # 10 auxiliary lag shifts condensed out
+    assert all(not name.startswith("AUX_ENDO_LAG") for name in [model.endogenous[s] for s in tp_cond.states])
+
+    # Check Order 2 memory-tractability
+    tp2 = TaylorPerturbation(model, 2, condense=True).solve()
+    assert tp2.nx == 10
+    assert tp2.coefficients.shape[1] == 105
+
+
+@pytest.mark.parametrize("model_name", ["RBC.mod", "fs2000.mod"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_condense_static_agrees(model_name, deterministic):
+    model = load(model_name)
+    tp_auto = TaylorPerturbation(
+        model, 3, sylvester="implicit", deterministic=deterministic, condense_static="auto"
+    ).solve(check="full")
+    tp_true = TaylorPerturbation(
+        model, 3, sylvester="implicit", deterministic=deterministic, condense_static=True
+    ).solve(check="full")
+    tp_false = TaylorPerturbation(
+        model, 3, sylvester="implicit", deterministic=deterministic, condense_static=False
+    ).solve(check="full")
+
+    assert tp_auto.condense_static == "auto"
+    assert tp_true.condense_static is True
+    assert tp_false.condense_static is False
+    assert tp_auto.max_residual < 1e-12
+    assert tp_true.max_residual < 1e-12
+    assert tp_false.max_residual < 1e-12
+    assert np.allclose(tp_true.coefficients, tp_false.coefficients, atol=1e-12)
+    assert np.allclose(tp_auto.coefficients, tp_false.coefficients, atol=1e-12)
+
+
+@pytest.mark.parametrize("sylvester", ["implicit", "block", "block-schur", "schur"])
+def test_deterministic_mode(rbc, tp3, sylvester):
+    tp_det = TaylorPerturbation(rbc, 3, deterministic=True, sylvester=sylvester).solve(check="full")
+    assert tp_det.deterministic is True
+    assert tp_det.n_w == tp_det.nx
+    assert tp_det.Sigma.shape == (0, 0)
+    assert tp_det.max_residual < 1e-12
+
+    # Must match the stochastic decision rule evaluated at u = 0, sigma = 0
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(5, tp_det.nx)) * 0.05
+    w_stoch = np.hstack([x, np.zeros((5, tp3.m + 1))])
+    assert np.allclose(tp_det.g(x), tp3.g(w_stoch), atol=1e-13)
+    assert np.allclose(tp_det.coef(x=[0, 1]), tp3.coef(x=[0, 1]), atol=1e-13)
+
+    with pytest.raises(ValueError):
+        tp_det.coef(u=[0])
+    with pytest.raises(ValueError):
+        tp_det.coef(s=1)
+
+
+def test_deterministic_shockless_model():
+    model = DynareModel(
+        """
+        var x;
+        parameters rho;
+        rho = 0.5;
+        model;
+        x = rho * x(-1) + 0.1 * x(-1)^2;
+        end;
+        initval;
+        x = 0;
+        end;
+        """
+    )
+    tp = TaylorPerturbation(model, 3, deterministic=True).solve(check="full")
+    assert tp.max_residual < 1e-14
+    assert np.isclose(tp.coef(x=[0])[0], 0.5)
+    assert np.isclose(tp.coef(x=[0, 0])[0], 0.1)
+    assert np.isclose(tp.coef(x=[0, 0, 0])[0], 0.0)
+
+
+@pytest.mark.parametrize("model_name", ["RBC.mod", "fs2000.mod"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_gmres_state_powers_agrees_with_dense(model_name, deterministic):
+    model = load(model_name)
+    tp_dense = TaylorPerturbation(
+        model, 3, sylvester="implicit", deterministic=deterministic
+    ).solve(check="full")
+    tp_gmres = TaylorPerturbation(
+        model, 3, sylvester="implicit", deterministic=deterministic, state_powers_dense_max=0
+    ).solve(check="full")
+
+    assert len(tp_gmres.gmres_iterations) > 0
+    assert tp_gmres.max_residual < 1e-11
+    assert np.allclose(tp_gmres.coefficients, tp_dense.coefficients, rtol=1e-11, atol=1e-12)
+
+
+def test_check_modes(rbc):
+    tp_solve = TaylorPerturbation(rbc, 3).solve(check="solve")
+    tp_full = TaylorPerturbation(rbc, 3).solve(check="full")
+    tp_true = TaylorPerturbation(rbc, 3).solve(check=True)
+    tp_none = TaylorPerturbation(rbc, 3).solve(check="none")
+    tp_false = TaylorPerturbation(rbc, 3).solve(check=False)
+
+    assert tp_solve.max_residual < 1e-12
+    assert tp_full.max_residual < 1e-12
+    assert tp_true.max_residual < 1e-12
+    assert tp_none.max_residual == 0.0
+    assert tp_false.max_residual == 0.0
+    assert np.allclose(tp_solve.C, tp_full.C, atol=1e-14)
+    assert np.allclose(tp_solve.C, tp_none.C, atol=1e-14)
+
+    with pytest.raises(ValueError):
+        TaylorPerturbation(rbc, 2).solve(check="bogus")
+    with pytest.raises(ValueError):
+        TaylorPerturbation(rbc, 2, condense_static="bogus")
+
+
+@pytest.mark.parametrize("model_name", ["RBC.mod", "Occbin_example.mod"])
+def test_from_tapefun_and_json_roundtrip(model_name):
+    model = load(model_name)
+    tp_model = TaylorPerturbation(model, 3).solve(check="full")
+
+    tape = model.dynamic_tape(0)
+    tape_rt = TapeFun.from_json(tape.to_json())
+    tp_tape = TaylorPerturbation(
+        tape_rt,
+        3,
+        ybar=tp_model.ybar,
+        params=params(model),
+        Sigma=tp_model.Sigma,
+    ).solve(check="full")
+
+    assert tp_tape.max_residual < 1e-12
+    assert np.allclose(tp_tape.ybar, tp_model.ybar, atol=1e-14)
+    assert np.allclose(tp_tape.C, tp_model.C, atol=1e-13)
+    assert np.allclose(tp_tape.coefficients, tp_model.coefficients, atol=1e-13)
+
+
+def test_higher_order_and_linear_operator(rbc):
+    tp5 = TaylorPerturbation(rbc, 5).solve(check="full")
+    assert tp5.max_residual < 1e-12
+    assert np.abs(tp5.residual(5)).max() < 1e-12
+    S2, cols2 = tp5.linear_operator(2)
+    assert S2.shape == (len(cols2), len(cols2))
+    assert tp5.C.shape[0] == tp5.n
+
+
+
+

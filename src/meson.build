@@ -218,9 +218,13 @@ if not build_library.disabled()
       nb_combined_cpp = fs.copyfile(nb_paths[3], 'nb_combined.cpp')
 
       py3_dep = py3_inst.dependency(required : false)
+      openmp_dep = dependency('openmp', required : false)
       # Eigen (header-only) is used by the perturbation solver
       eigen_dep = dependency('eigen3')
       pylib_deps = [boost_dep, threads_dep, eigen_dep]
+      if openmp_dep.found()
+        pylib_deps += [openmp_dep]
+      endif
       if py3_dep.found()
         pylib_deps += [py3_dep]
       endif
