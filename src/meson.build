@@ -253,6 +253,12 @@ if not build_library.disabled()
         copy : true
       )
       configure_file(
+        input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / 'perturbation.py',
+        output : 'perturbation.py',
+        build_subdir : 'dynare_preprocessor',
+        copy : true
+      )
+      configure_file(
         input : meson.project_source_root() / 'python' / 'dynare_preprocessor' / 'tape.py',
         output : 'tape.py',
         build_subdir : 'dynare_preprocessor',

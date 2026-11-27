@@ -236,16 +236,20 @@ where $\hat x$ are the deviations of the state variables (endogenous variables a
 model = dp.DynareModel("RBC.mod", stochastic=True)
 tp = dp.TaylorPerturbation(model, order=3).solve()
 
-tp.states            # indices of the state variables
-tp.exponents         # (n_monomials, n_w) exponents of the monomials in w
-tp.coefficients      # (n_endo, n_monomials) coefficients of g
+tp.states              # int64 ndarray of state variable indices
+tp.exponents           # (n_monomials, Nw) exponents of the monomials in w
+tp.coefficients        # (n_endo, n_monomials) coefficients of g on w-monomials
 tp.coef(x=[0], u=[0])  # coefficient vector of xhat_0 * u_0
-tp.coef(s=2)         # risk correction (sigma^2 term)
-tp.g(w)              # decision rule (levels) at w, shape (n_w,) or (N, n_w)
-tp.max_residual      # max |degree-k residual| after each order (check=True)
+tp.coef(s=2)           # risk correction (sigma^2 term)
+tp.g(w)                # decision rule (levels) at w, shape (..., Nw) -> (..., n)
+tp.max_residual        # max residual after each order (check="solve" | "full" | "none")
+tp.second_order()      # SecondOrder(ybar, g_x, g_e, g_xx, g_xe, g_ee, g_ss)
+sim = tp.simulate(T=100, seed=0, pruned=False)  # or pruned=True with dyno installed
 ```
 
-Constructor options: `ybar` (expansion point, default: values from the model context, refined by Newton steps unless `polish=False`), `params`, `Sigma` (default: from the `shocks` block), `states_only`, `sylvester` (`"implicit"` [default], `"block"`, `"block-schur"`, or `"schur"`), `first_order` (`"cyclic_reduction"` [default] or `"schur"`), `condense` (`True` [default]), `deterministic` (`False` [default]), `condense_static` (`"auto"` [default], `True`, or `False`), and `state_powers_dense_max` (`5000` [default]). `TaylorPerturbation` can also be constructed directly from a standalone `TapeFun`. Requirements: leads and lags in $\{-1, 0, 1\}$, exogenous variables at date $t$ only, and no external functions. By default, the first-order quadratic matrix equation is solved using state-space condensation and Möbius-shifted Cyclic Reduction (SDA) on $n_{\text{dyn}} \times n_{\text{dyn}}$ real matrices; eigenvalues with modulus below $1 + 10^{-6}$ count as stable, as in Dynare.
+Constructor options: `ybar` (expansion point, default: values from the model context, refined by Newton steps unless `polish=False`), `params`, `Sigma` (default: from the `shocks` block), `states_only`, `sylvester` (`"implicit"` [default], `"block"`, `"block-schur"`, or `"schur"`), `first_order` (`"cyclic_reduction"` [default] or `"schur"`), `condense` (`True` [default]), `deterministic` (`False` [default]), `condense_static` (`"auto"` [default], `True`, or `False`), and `state_powers_dense_max` (`5000` [default]). `TaylorPerturbation` can also be constructed directly from a standalone `TapeFun` and exposes `dyno.experimental.tpsa`-compatible attributes (`K`, `Nw`, `mu`, `basis`, `is_w`, `C`, `endo`, `exo`) so it drops directly into `dyno.experimental.pruning.PrunedSimulator`.
+
+See [`doc/perturbation.md`](doc/perturbation.md) for the full guide, examples (including `TapeFun` JSON interchange, deterministic mode, simulation, and diagnostics), and API reference.
 
 For a quick timing check, `pixi run python_demo [max_order]` runs `scripts/python_demo.py`. The script has an RBC model built in, solves it at orders 1 to `max_order` (default 6), and prints a table. For each order, the table shows the number of monomials, the time to solve, and the largest residual. It uses the extension in `build/src`, so run `pixi run compile` first.
 

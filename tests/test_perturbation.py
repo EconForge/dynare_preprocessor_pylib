@@ -403,5 +403,75 @@ def test_higher_order_and_linear_operator(rbc):
     assert tp5.C.shape[0] == tp5.n
 
 
+def test_dyno_tpsa_api_alignment(rbc, tp3):
+    # Aliases, metadata, and Basis view
+    assert tp3.K == tp3.order == 3
+    assert tp3.Nw == tp3.n_w
+    assert tp3.mu == tp3.m
+    assert tp3.i_sigma == tp3.nx + tp3.mu
+    assert len(tp3.i_up) == tp3.mu
+    assert tp3.endo == list(rbc.endogenous)
+    assert tp3.exo == list(rbc.exogenous)
+    assert tp3.t_basis >= 0.0
+    assert isinstance(tp3.states, np.ndarray)
+    assert tp3.is_w.dtype == np.bool_
+    assert tp3.is_w.shape == (tp3.basis.M,)
+
+    b = tp3.basis
+    assert b.nvars == tp3.Nw + tp3.mu
+    assert b.order == tp3.K
+    assert b.exps.shape == (b.M, b.nvars)
+    assert b.offsets.shape == (b.order + 2,)
+    assert b.prefix(2).M == b.offsets[3]
+    idx = b.lookup(b.exps[:5])
+    assert np.array_equal(idx, np.arange(5))
+    assert b.index[tuple(int(v) for v in b.exps[3])] == 3
+
+    # Arbitrary leading dimensions for g(w)
+    rng = np.random.default_rng(1)
+    w3 = rng.normal(size=(2, 3, tp3.Nw)) * 0.05
+    y3 = tp3.g(w3)
+    assert y3.shape == (2, 3, tp3.n)
+    assert np.allclose(y3.reshape(-1, tp3.n), tp3.g(w3.reshape(-1, tp3.Nw)), atol=1e-14)
+
+    # residual(k, C=...) and compose_future(k, C)
+    assert np.allclose(tp3.residual(2, C=tp3.C), tp3.residual(2), atol=1e-14)
+    Y1 = tp3.compose_future(2, tp3.C[:, : b.offsets[3]])
+    assert Y1.shape == (tp3.n, b.offsets[3])
+
+    # eval_f, draw_shocks, unpruned simulate, euler_residual, convergence_table
+    r0 = tp3.eval_f(tp3.ybar, tp3.ybar, tp3.ybar, np.zeros(tp3.m))
+    assert np.abs(r0).max() < 1e-12
+
+    sh = tp3.draw_shocks(10, seed=42, n_draws=2)
+    assert sh.shape == (2, 10, tp3.mu)
+    sim = tp3.simulate(shocks=sh, pruned=False)
+    assert sim["y"].shape == (2, 10, tp3.n)
+    assert np.allclose(sim["e"], sh)
+
+    ts, tab, rates = tp3.convergence_table(ts=(0.8, 0.4, 0.2), seed=0, verbose=False)
+    assert tab.shape == (3, 3)
+    for k in range(3):
+        assert np.allclose(rates[:, k], k + 2, atol=0.1)
+
+    # second_order() matches order-2 decision rule to machine precision
+    so = tp3.second_order()
+    xhat = rng.normal(size=tp3.nx) * 0.05
+    u = rng.normal(size=tp3.m) * 0.01
+    y_prev = np.zeros(tp3.n)
+    y_prev[tp3.states] = xhat
+    y_so = (
+        so.ybar
+        + so.g_x @ y_prev
+        + so.g_e @ u
+        + 0.5 * np.einsum("ijk,j,k->i", so.g_xx, y_prev, y_prev)
+        + np.einsum("ijk,j,k->i", so.g_xe, y_prev, u)
+        + 0.5 * np.einsum("ijk,j,k->i", so.g_ee, u, u)
+        + 0.5 * so.g_ss
+    )
+    assert np.allclose(y_so, tp3.g(np.concatenate([xhat, u, [1.0]]), order=2), atol=1e-14)
+
+
+
 
 

@@ -89,6 +89,8 @@ class Basis
 public:
   //! Product table (pair_start, ic) is built lazily on first use unless products=true
   Basis(int nvars, int order, bool products = false);
+  Basis(const Basis&) = delete;
+  Basis& operator=(const Basis&) = delete;
 
   struct SubBasis
   {
@@ -432,11 +434,21 @@ public:
   //! Solve order by order.
   //! `check`: "solve" (default, cheap linear residual |A C_k + B C_k S_k + R_k|),
   //!          "full" (recompute full residual(k) after each solve), or "none".
-  void solve(const std::string& check = "solve");
-  void solve(bool check) { solve(check ? std::string("full") : std::string("none")); }
+  void solve(const std::string& check = "solve", bool verbose = false);
+  void solve(bool check, bool verbose = false)
+  {
+    solve(check ? std::string("full") : std::string("none"), verbose);
+  }
 
-  //! Coefficients (n x Mk) of E f(...) truncated at order k
-  [[nodiscard]] RowMatrix residual(int k) const;
+  //! Coefficients (n x Mk) of E f(...) truncated at order k (optional C override)
+  [[nodiscard]] RowMatrix residual(int k, const RowMatrix* C_override = nullptr) const;
+  //! Coefficients (n x Mk) of g(Es g(w), u', sigma) for g with coefficients Ck
+  [[nodiscard]] RowMatrix compose_future(int k, const RowMatrix& Ck) const;
+  //! Evaluate dynamic equations f(y_{t+1}, y_t, y_{t-1}, e_t) at float vectors
+  [[nodiscard]] std::vector<double> eval_f(std::span<const double> y_plus,
+                                           std::span<const double> y_curr,
+                                           std::span<const double> y_minus,
+                                           std::span<const double> exo) const;
   //! S_k on the degree-k w-monomials, and their indices in the basis
   [[nodiscard]] std::pair<Matrix, std::vector<int>> linear_operator(int k) const;
   //! Decision rule (levels) at the rows of w (N x Nw), truncated at `order`
@@ -451,6 +463,7 @@ public:
   bool deterministic {false};
   std::string condense_static {"auto"};
   int state_powers_dense_max {kStatePowersDenseMax};
+  std::vector<std::string> endo, exo;
   std::vector<int> states, i_up;
   std::vector<double> ybar;
   Matrix Sigma, f_p, f_0, f_m, f_e;
@@ -460,6 +473,7 @@ public:
   std::map<int, std::map<std::string, double>> timings;
   std::map<int, int> unknowns;
   std::map<int, int> gmres_iterations;
+  double t_basis {0.0};
   double max_residual {0.0};
   bool solved {false};
 
@@ -503,7 +517,6 @@ private:
   void init_common(bool polish, bool states_only);
   void set_steady_state();
   void ensure_composition_tables() const;
-  [[nodiscard]] RowMatrix compose_future(int k, const RowMatrix& Ck) const;
   [[nodiscard]] RowMatrix monomial_table(int k, const std::vector<Inner>& inner,
                                          const std::vector<int>& rows, bool linear) const;
   void build_substitution_tables(const Matrix& G, const Matrix& H, int max_deg);

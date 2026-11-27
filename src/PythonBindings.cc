@@ -119,6 +119,39 @@ to_numpy_matrix(const Eigen::Ref<const perturbation::RowMatrix>& mat)
                      static_cast<size_t>(mat.rows()), static_cast<size_t>(mat.cols()));
 }
 
+nb::object
+to_numpy_1d_int64(const std::vector<int>& data)
+{
+  auto* ptr = new int64_t[data.size()];
+  for (size_t i = 0; i < data.size(); i++)
+    ptr[i] = static_cast<int64_t>(data[i]);
+  nb::capsule owner(ptr, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+  size_t shape[1] = {data.size()};
+  return nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>(ptr, 1, shape, owner).cast();
+}
+
+nb::object
+to_numpy_2d_int64(const std::vector<int>& data, size_t rows, size_t cols)
+{
+  auto* ptr = new int64_t[rows * cols];
+  for (size_t i = 0; i < rows * cols; i++)
+    ptr[i] = static_cast<int64_t>(data[i]);
+  nb::capsule owner(ptr, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+  size_t shape[2] = {rows, cols};
+  return nb::ndarray<nb::numpy, int64_t, nb::ndim<2>>(ptr, 2, shape, owner).cast();
+}
+
+nb::object
+to_numpy_1d_bool(const std::vector<char>& data)
+{
+  auto* ptr = new bool[data.size()];
+  for (size_t i = 0; i < data.size(); i++)
+    ptr[i] = (data[i] != 0);
+  nb::capsule owner(ptr, [](void* p) noexcept { delete[] static_cast<bool*>(p); });
+  size_t shape[1] = {data.size()};
+  return nb::ndarray<nb::numpy, bool, nb::ndim<1>>(ptr, 1, shape, owner).cast();
+}
+
 // Contiguous float64 2D array from any array-like
 perturbation::RowMatrix
 from_array_like_2d(nb::handle h, const char* name)
@@ -665,6 +698,80 @@ NB_MODULE(_dynare_preprocessor, m)
            nb::arg("derivs_order") = 0, nb::arg("params") = nb::none(),
            nb::arg("include_labels") = true,
            "Build a TapeFun for the static model equations (and optional analytical Jacobian)");
+  // Basis class (monomial basis for truncated power series)
+  using perturbation::Basis;
+  nb::class_<Basis>(
+      m, "Basis",
+      "Monomial basis in `nvars` variables up to total degree `order`, sorted by degree.")
+      .def(nb::init<int, int, bool>(), nb::arg("nvars"), nb::arg("order"),
+           nb::arg("products") = false)
+      .def_ro("nvars", &Basis::nvars)
+      .def_ro("order", &Basis::order)
+      .def_ro("M", &Basis::M)
+      .def_prop_ro("offsets", [](const Basis& b) { return to_numpy_1d_int64(b.offsets); })
+      .def_prop_ro("exps",
+                   [](const Basis& b) {
+                     return to_numpy_2d_int64(b.exps, static_cast<size_t>(b.M),
+                                              static_cast<size_t>(b.nvars));
+                   })
+      .def_prop_ro("degree", [](const Basis& b) { return to_numpy_1d_int64(b.degree); })
+      .def_prop_ro("parent", [](const Basis& b) { return to_numpy_1d_int64(b.parent); })
+      .def_prop_ro("var", [](const Basis& b) { return to_numpy_1d_int64(b.var); })
+      .def("prefix", &Basis::prefix, nb::arg("k"), nb::rv_policy::reference_internal,
+           "Prefix basis truncated at order k <= order")
+      .def(
+          "lookup",
+          [](const Basis& b, nb::handle rows) -> nb::object {
+            nb::object np = nb::module_::import_("numpy");
+            nb::object arr = np.attr("ascontiguousarray")(rows, "int64");
+            const int ndim = nb::cast<int>(arr.attr("ndim"));
+            if (ndim == 1)
+              {
+                auto a = nb::cast<nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig,
+                                              nb::device::cpu>>(arr);
+                if (static_cast<int>(a.shape(0)) != b.nvars)
+                  throw nb::value_error("exponent vector length does not match basis.nvars");
+                std::vector<int> e(static_cast<size_t>(b.nvars));
+                for (int i = 0; i < b.nvars; i++)
+                  e[i] = static_cast<int>(a(i));
+                return nb::cast(b.index(e));
+              }
+            if (ndim == 2)
+              {
+                auto a = nb::cast<nb::ndarray<const int64_t, nb::ndim<2>, nb::c_contig,
+                                              nb::device::cpu>>(arr);
+                const size_t n_rows = a.shape(0);
+                if (static_cast<int>(a.shape(1)) != b.nvars)
+                  throw nb::value_error("exponent row width does not match basis.nvars");
+                std::vector<int> out(n_rows);
+                std::vector<int> e(static_cast<size_t>(b.nvars));
+                for (size_t r = 0; r < n_rows; r++)
+                  {
+                    for (int i = 0; i < b.nvars; i++)
+                      e[i] = static_cast<int>(a(r, i));
+                    out[r] = b.index(e);
+                  }
+                return to_numpy_1d_int64(out);
+              }
+            throw nb::value_error("lookup expects a 1D or 2D integer array");
+          },
+          nb::arg("rows"), "Look up monomial index (1D) or indices (2D) for exponent rows")
+      .def_prop_ro(
+          "index",
+          [](const Basis& b) {
+            nb::dict d;
+            for (int j = 0; j < b.M; j++)
+              {
+                const int* ej = b.exponents(j);
+                nb::list lst;
+                for (int i = 0; i < b.nvars; i++)
+                  lst.append(ej[i]);
+                d[nb::tuple(lst)] = j;
+              }
+            return d;
+          },
+          "Dictionary mapping exponent tuples to monomial indices");
+
   // TaylorPerturbation class
   using perturbation::TaylorPerturbation;
   auto parse_condense_static = [](nb::handle h) -> std::string {
@@ -692,7 +799,7 @@ NB_MODULE(_dynare_preprocessor, m)
     throw nb::type_error("check must be 'solve', 'full', True, or False");
   };
   nb::class_<TaylorPerturbation>(
-      m, "TaylorPerturbation",
+      m, "TaylorPerturbation", nb::dynamic_attr(),
       "Perturbation solution of arbitrary order, computed with truncated power series.\n\n"
       "The decision rule is y_t = ybar + g(w), w = (xhat_{t-1}, u_t, sigma) (or w = xhat_{t-1}\n"
       "when deterministic=True), where xhat are the deviations of the state variables\n"
@@ -782,21 +889,38 @@ NB_MODULE(_dynare_preprocessor, m)
           "imported from JSON) whose inputs follow the standard dynamic model layout.")
       .def(
           "solve",
-          [parse_check](nb::handle self, nb::handle check) {
-            nb::cast<TaylorPerturbation&>(self).solve(parse_check(check));
+          [parse_check](nb::handle self, nb::handle check, bool verbose) {
+            nb::cast<TaylorPerturbation&>(self).solve(parse_check(check), verbose);
             return nb::borrow(self);
           },
-          nb::arg("check") = "solve",
+          nb::arg("check") = "solve", nb::arg("verbose") = false,
           "Solve order by order and return self. `check` controls residual verification:\n"
           "  'solve' (default): cheap check on the linear system |A C_k + B C_k S_k + R_k|;\n"
           "  'full' / True: recompute the full degree-k residual(k) after each solve;\n"
-          "  'none' / False: skip residual checking.")
+          "  'none' / False: skip residual checking.\n"
+          "With `verbose=True`, prints per-order unknowns, residual, and timing.")
       .def_ro("order", &TaylorPerturbation::K)
+      .def_ro("K", &TaylorPerturbation::K)
       .def_ro("n", &TaylorPerturbation::n)
       .def_ro("m", &TaylorPerturbation::m)
+      .def_ro("mu", &TaylorPerturbation::mu)
       .def_ro("nx", &TaylorPerturbation::nx)
       .def_ro("n_w", &TaylorPerturbation::Nw)
-      .def_ro("states", &TaylorPerturbation::states, "Indices of the state variables")
+      .def_ro("Nw", &TaylorPerturbation::Nw)
+      .def_ro("i_sigma", &TaylorPerturbation::i_sigma)
+      .def_ro("i_up", &TaylorPerturbation::i_up)
+      .def_ro("endo", &TaylorPerturbation::endo)
+      .def_ro("exo", &TaylorPerturbation::exo)
+      .def_ro("t_basis", &TaylorPerturbation::t_basis)
+      .def_prop_ro("states",
+                   [](const TaylorPerturbation& tp) { return to_numpy_1d_int64(tp.states); },
+                   "Indices of the state variables (int64 ndarray)")
+      .def_prop_ro("is_w",
+                   [](const TaylorPerturbation& tp) { return to_numpy_1d_bool(tp.is_w); },
+                   "Boolean mask of basis monomials involving no future shocks u'")
+      .def_prop_ro("basis",
+                   [](const TaylorPerturbation& tp) -> const Basis& { return *tp.basis; },
+                   nb::rv_policy::reference_internal, "Monomial basis in z = (w, u')")
       .def_ro("max_residual", &TaylorPerturbation::max_residual)
       .def_ro("timings", &TaylorPerturbation::timings)
       .def_ro("unknowns", &TaylorPerturbation::unknowns)
@@ -890,32 +1014,66 @@ NB_MODULE(_dynare_preprocessor, m)
           [](const TaylorPerturbation& tp, nb::handle w, std::optional<int> order) -> nb::object {
             nb::object arr = nb::module_::import_("numpy").attr("asarray")(w, "float64");
             const int ndim = nb::cast<int>(arr.attr("ndim"));
+            if (ndim == 0)
+              throw nb::value_error("w must have at least 1 dimension");
             if (ndim == 1)
               {
                 auto out = tp.g(from_array_like_2d(arr.attr("reshape")(1, -1), "w"), order);
                 return to_numpy_1d(std::vector<double>(out.data(), out.data() + out.size()));
               }
-            return to_numpy_matrix(tp.g(from_array_like_2d(arr, "w"), order));
+            if (ndim == 2)
+              return to_numpy_matrix(tp.g(from_array_like_2d(arr, "w"), order));
+            nb::tuple orig_shape = nb::cast<nb::tuple>(arr.attr("shape"));
+            nb::object flat_in = arr.attr("reshape")(-1, tp.Nw);
+            nb::object flat_out = to_numpy_matrix(tp.g(from_array_like_2d(flat_in, "w"), order));
+            nb::list out_shape;
+            for (int i = 0; i < ndim - 1; i++)
+              out_shape.append(orig_shape[i]);
+            out_shape.append(tp.n);
+            return flat_out.attr("reshape")(nb::tuple(out_shape));
           },
           nb::arg("w"), nb::arg("order") = nb::none(),
-          "Decision rule (levels) at w = (xhat, u, sigma), shape (n_w,) or (N, n_w),\n"
+          "Decision rule (levels) at w = (xhat, u, sigma), shape (..., Nw),\n"
           "optionally truncated at a lower order.")
       .def(
           "residual",
-          [](const TaylorPerturbation& tp, int k) {
+          [](const TaylorPerturbation& tp, int k, nb::handle C_override) {
             if (k < 0 || k > tp.K)
               throw nb::value_error("invalid order");
-            return to_numpy_matrix(tp.residual(k));
+            if (C_override.is_none())
+              return to_numpy_matrix(tp.residual(k));
+            perturbation::RowMatrix C_mat = from_array_like_2d(C_override, "C");
+            return to_numpy_matrix(tp.residual(k, &C_mat));
           },
-          nb::arg("k"),
+          nb::arg("k"), nb::arg("C") = nb::none(),
           "Coefficients (n, M_k) of E f(...) on the basis truncated at order k")
+      .def(
+          "compose_future",
+          [](const TaylorPerturbation& tp, int k, nb::handle C_in) {
+            if (k < 0 || k > tp.K)
+              throw nb::value_error("invalid order");
+            perturbation::RowMatrix C_mat = from_array_like_2d(C_in, "C");
+            return to_numpy_matrix(tp.compose_future(k, C_mat));
+          },
+          nb::arg("k"), nb::arg("C"),
+          "Coefficients (n, M_k) of g(Es g(w), u', sigma) for g with coefficients C")
+      .def(
+          "eval_f",
+          [](const TaylorPerturbation& tp, nb::handle y_plus, nb::handle y_curr, nb::handle y_minus,
+             nb::handle exo_in) {
+            InputSpan yp(y_plus), y0(y_curr), ym(y_minus), e(exo_in);
+            return to_numpy_1d(tp.eval_f(yp.span(), y0.span(), ym.span(), e.span()));
+          },
+          nb::arg("y_plus"), nb::arg("y_curr"), nb::arg("y_minus"), nb::arg("exo"),
+          "Evaluate dynamic equations f(y_{t+1}, y_t, y_{t-1}, e_t) at float vectors")
       .def(
           "linear_operator",
           [](const TaylorPerturbation& tp, int k) {
             if (k < 1 || k > tp.K)
               throw nb::value_error("invalid order");
             auto [S, idx] = tp.linear_operator(k);
-            return nb::make_tuple(to_numpy_matrix(perturbation::RowMatrix(S)), idx);
+            return nb::make_tuple(to_numpy_matrix(perturbation::RowMatrix(S)),
+                                  to_numpy_1d_int64(idx));
           },
           nb::arg("k"),
           "Return (S_k, w_indices) for the degree-k linear operator on w-monomials");

@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <numbers>
@@ -3220,6 +3221,8 @@ TaylorPerturbation::TaylorPerturbation(const DynareModel& model, int order,
     deterministic {deterministic_arg},
     condense_static {condense_static_arg},
     state_powers_dense_max {state_powers_dense_max_arg},
+    endo {model.endogenous},
+    exo {model.exogenous},
     tape {model, default_params(model, params)}
 {
   if (model.equations.size() != static_cast<size_t>(n))
@@ -3281,6 +3284,30 @@ TaylorPerturbation::TaylorPerturbation(const tape::TapeFun& tape_fun, int order,
 {
   n = tape.n_endo;
   m = tape.n_exo;
+  for (const auto& inp : tape_fun.inputs)
+    {
+      if ((inp.name == "y_curr" || inp.name == "y_future" || inp.name == "y_past"
+           || inp.name == "endo" || inp.name == "endo_curr" || inp.name == "endo_lead"
+           || inp.name == "endo_lag")
+          && endo.empty() && static_cast<int>(inp.symbols.size()) == n)
+        endo = inp.symbols;
+      else if ((inp.name == "exo" || inp.name == "x" || inp.name == "exogenous"
+                || inp.name == "shocks")
+               && exo.empty() && static_cast<int>(inp.symbols.size()) == m)
+        exo = inp.symbols;
+    }
+  if (static_cast<int>(endo.size()) != n)
+    {
+      endo.resize(static_cast<size_t>(n));
+      for (int i = 0; i < n; i++)
+        endo[i] = "y_" + std::to_string(i);
+    }
+  if (static_cast<int>(exo.size()) != m)
+    {
+      exo.resize(static_cast<size_t>(m));
+      for (int i = 0; i < m; i++)
+        exo[i] = "e_" + std::to_string(i);
+    }
   if (tape.n_outputs != n)
     throw ModelSemanticException(
         "Perturbation: the number of equations must equal the number of endogenous variables");
@@ -3384,7 +3411,8 @@ TaylorPerturbation::init_common(bool polish, bool states_only)
   basis = std::make_unique<Basis>(Nw + mu, K, /*products=*/false);
   for (int k = 1; k < K; k++)
     (void) basis->prefix(k);
-  timings[0]["basis"] = seconds_since(t0);
+  t_basis = seconds_since(t0);
+  timings[0]["basis"] = t_basis;
 
   is_w.assign(static_cast<size_t>(basis->M), 1);
   if (!deterministic)
@@ -3661,12 +3689,15 @@ TaylorPerturbation::monomial_table(int k, const std::vector<Inner>& inner,
 }
 
 RowMatrix
-TaylorPerturbation::residual(int k) const
+TaylorPerturbation::residual(int k, const RowMatrix* C_override) const
 {
   const Basis& b = *basis;
   const Algebra alg(b, k);
   const int Mk = alg.M;
-  const RowMatrix Ck = C.leftCols(Mk);
+  const RowMatrix& Csrc = C_override ? *C_override : C;
+  if (Csrc.rows() != n || Csrc.cols() < Mk)
+    throw ModelSemanticException("Perturbation: C override has wrong shape for residual(k)");
+  const RowMatrix Ck = Csrc.leftCols(Mk);
 
   const RowMatrix Y1 = compose_future(k, Ck);
 
@@ -3718,6 +3749,21 @@ TaylorPerturbation::residual(int k) const
         F.row(e) = Eigen::Map<const Eigen::RowVectorXd>(out[e].c.data(), Mk);
     }
   return E.apply(F);
+}
+
+std::vector<double>
+TaylorPerturbation::eval_f(std::span<const double> y_plus, std::span<const double> y_curr,
+                           std::span<const double> y_minus, std::span<const double> exo_in) const
+{
+  if (static_cast<int>(y_plus.size()) != n || static_cast<int>(y_curr.size()) != n
+      || static_cast<int>(y_minus.size()) != n || static_cast<int>(exo_in.size()) != m)
+    throw ModelSemanticException("Perturbation::eval_f: argument length mismatch");
+  std::vector<double> args(static_cast<size_t>(3 * n + m));
+  std::copy(y_plus.begin(), y_plus.end(), args.begin());
+  std::copy(y_curr.begin(), y_curr.end(), args.begin() + n);
+  std::copy(y_minus.begin(), y_minus.end(), args.begin() + 2 * n);
+  std::copy(exo_in.begin(), exo_in.end(), args.begin() + 3 * n);
+  return tape.eval_float(args);
 }
 
 std::pair<Matrix, std::vector<int>>
@@ -4028,7 +4074,7 @@ TaylorPerturbation::solve_implicit_condensed(
 }
 
 void
-TaylorPerturbation::solve(const std::string& check)
+TaylorPerturbation::solve(const std::string& check, bool verbose)
 {
   if (check != "solve" && check != "full" && check != "none")
     throw ModelSemanticException("Perturbation: unknown check mode '" + check
@@ -4308,12 +4354,13 @@ TaylorPerturbation::solve(const std::string& check)
       timings[k]["sylvester"] = seconds_since(t0);
       unknowns[k] = nunknown;
 
+      double order_res = 0.0;
       if (check == "full")
         {
           const RowMatrix Rk = residual(k);
-          const double r
+          order_res
               = Rk.middleCols(b.offsets[k], b.offsets[k + 1] - b.offsets[k]).cwiseAbs().maxCoeff();
-          max_residual = std::max(max_residual, r);
+          max_residual = std::max(max_residual, order_res);
         }
       else if (check == "solve")
         {
@@ -4342,8 +4389,17 @@ TaylorPerturbation::solve(const std::string& check)
           else
             DS = Dk * S;
           const Matrix E_mat = A * Dk + B * DS + Rc;
-          const double r = E_mat.size() > 0 ? E_mat.cwiseAbs().maxCoeff() : 0.0;
-          max_residual = std::max(max_residual, r);
+          order_res = E_mat.size() > 0 ? E_mat.cwiseAbs().maxCoeff() : 0.0;
+          max_residual = std::max(max_residual, order_res);
+        }
+      if (verbose)
+        {
+          const double tot = timings[k]["residual"] + timings[k]["operator"] + timings[k]["sylvester"];
+          if (check != "none")
+            std::printf("order %d: %d unknowns, max residual %.3e, total %.3fs\n", k, unknowns[k],
+                        order_res, tot);
+          else
+            std::printf("order %d: %d unknowns, total %.3fs\n", k, unknowns[k], tot);
         }
     }
 
