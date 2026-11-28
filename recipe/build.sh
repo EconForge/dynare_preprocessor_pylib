@@ -1,6 +1,9 @@
 #!/bin/bash
 set -e
 
+export BOOST_ROOT="$PREFIX"
+export BOOSTROOT="$PREFIX"
+
 if [[ "${target_platform}" == "emscripten-wasm32" ]]; then
     # Generate Meson cross-file for emscripten
     cat << 'EOF' > emscripten.meson.cross
@@ -25,9 +28,9 @@ EOF
 
     sed -i "s|'\$PYTHON'|'${PYTHON}'|g" emscripten.meson.cross
 
-    export CFLAGS="$CFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fexceptions"
-    export CXXFLAGS="$CXXFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fexceptions"
-    export LDFLAGS="$LDFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fexceptions"
+    export CFLAGS="$CFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fwasm-exceptions"
+    export CXXFLAGS="$CXXFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fwasm-exceptions"
+    export LDFLAGS="$LDFLAGS -sWASM_BIGINT -sSIDE_MODULE=1 -fwasm-exceptions"
 
     meson setup build_wasm \
         --prefix=$PREFIX \
@@ -38,16 +41,13 @@ EOF
         -Dbuild_cli=disabled \
         -Dbuild_library=enabled \
         -Dbuild_doc=false \
-        -Dcpp_args="-fexceptions -sSIDE_MODULE=1 -sWASM_BIGINT" \
-        -Dcpp_link_args="-fexceptions -sSIDE_MODULE=1 -sWASM_BIGINT" \
+        -Dcpp_args="-fwasm-exceptions -sSIDE_MODULE=1 -sWASM_BIGINT" \
+        -Dcpp_link_args="-fwasm-exceptions -sSIDE_MODULE=1 -sWASM_BIGINT" \
         --cross-file=$(pwd)/emscripten.meson.cross
 
     meson compile -C build_wasm -v
     meson install -C build_wasm
 else
-    export BOOST_ROOT="$PREFIX"
-    export BOOSTROOT="$PREFIX"
-
     if [[ "${target_platform}" == osx-* ]]; then
         export CXXFLAGS="${CXXFLAGS} -D_LIBCPP_DISABLE_AVAILABILITY"
         EXTRA_CPP_ARGS="-D_LIBCPP_DISABLE_AVAILABILITY"

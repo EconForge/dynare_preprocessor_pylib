@@ -218,9 +218,41 @@ if not build_library.disabled()
       nb_combined_cpp = fs.copyfile(nb_paths[3], 'nb_combined.cpp')
 
       py3_dep = py3_inst.dependency(required : false)
-      openmp_dep = dependency('openmp', required : false)
+      if host_machine.system() == 'emscripten'
+        openmp_dep = dependency('', required : false)
+      else
+        openmp_dep = dependency('openmp', required : false)
+      endif
       # Eigen (header-only) is used by the perturbation solver
-      eigen_dep = dependency('eigen3')
+      eigen_dep = dependency('eigen3', required : false)
+      if not eigen_dep.found()
+        eigen_found = false
+        if cpp_compiler.has_header('Eigen/Dense')
+          eigen_dep = declare_dependency()
+          eigen_found = true
+        else
+          eigen_prefixes = []
+          eigen_env_paths = run_command(py3_inst, '-c',
+            'import os; print("\\n".join(os.environ.get(k, "") for k in ("PREFIX", "LIBRARY_PREFIX", "CONDA_PREFIX")))',
+            check : false).stdout().strip().split('\n')
+          foreach p : eigen_env_paths
+            if p != ''
+              eigen_prefixes += [p]
+            endif
+          endforeach
+          eigen_prefixes += ['/opt/homebrew', '/usr/local', '/usr']
+          foreach p : eigen_prefixes
+            if fs.is_dir(p / 'include' / 'eigen3')
+              eigen_dep = declare_dependency(include_directories : include_directories(p / 'include' / 'eigen3'))
+              eigen_found = true
+              break
+            endif
+          endforeach
+        endif
+        if not eigen_found
+          error('Eigen3 headers not found. Please install eigen.')
+        endif
+      endif
       pylib_deps = [boost_dep, threads_dep, eigen_dep]
       if openmp_dep.found()
         pylib_deps += [openmp_dep]

@@ -1,6 +1,6 @@
 [workspace]
 name = "dynare_preprocessor"
-version = "0.0.1"
+version = "0.0.2"
 description = "Dynare Preprocessor and Python nanobind bindings"
 authors = ["Pablo Winant <pablo.winant@gmail.com>"]
 channels = ["conda-forge"]
@@ -108,7 +108,7 @@ build-osx-64 = "RATTLER_BUILD_BUILTIN_CODESIGN=1 CONDA_OVERRIDE_OSX=11.0 rattler
 upload-osx-64 = "bash -c 'test -f ~/.env && export $(grep -v \"^#\" ~/.env | xargs); for f in output/osx-64/dynare-preprocessor-pylib-*.conda; do rattler-build upload prefix -c econforge --skip-existing \"$f\"; done'"
 
 # Upload all built packages across all platforms
-upload-all = "bash -c 'test -f ~/.env && export $(grep -v \"^#\" ~/.env | xargs); for f in output/*/dynare-preprocessor-pylib-0.0.1-*.conda; do rattler-build upload prefix -c econforge --skip-existing \"$f\"; done'"
+upload-all = "bash -c 'test -f ~/.env && export $(grep -v \"^#\" ~/.env | xargs); for f in output/*/dynare-preprocessor-pylib-0.0.2-*.conda; do rattler-build upload prefix -c econforge --skip-existing \"$f\"; done'"
 
 
 
